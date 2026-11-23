@@ -76,7 +76,7 @@ async fn purge_refuses_non_monotonic_sqlite_history_atomically() {
         .await
         .ok();
 
-    let no_op = client
+    let still_refused = client
         .call(
             "purge",
             json!({
@@ -85,24 +85,33 @@ async fn purge_refuses_non_monotonic_sqlite_history_atomically() {
             }),
         )
         .await
-        .ok();
-    assert_eq!(no_op["streams"][0]["deleted_count"], 0);
+        .err();
+    assert_eq!(still_refused["code"], "invalid_arguments");
+    assert_eq!(still_refused["details"]["deleted_count"], 0);
+
+    client.create_stream("monotonic").await;
+    client
+        .publish("monotonic", "first", json!({"phase": "first"}))
+        .await;
+    client
+        .publish("monotonic", "second", json!({"phase": "second"}))
+        .await;
     let purged = client
         .call(
             "purge",
             json!({
-                "streams": ["non-monotonic"],
+                "streams": ["monotonic"],
                 "cutoff": "9999-12-31T23:59:59Z",
             }),
         )
         .await
         .ok();
     assert_eq!(purged["streams"][0]["deleted_count"], 2);
-    let empty = client
+    let untouched = client
         .call("receive", receive_args(&handle, 10, RESULT_LIMIT as u64, 0))
         .await
         .ok();
-    assert_eq!(empty["status"], "empty");
+    assert_eq!(untouched["status"], "empty");
     let streams = client.call("stream", json!({"action": "list"})).await.ok();
     assert!(
         streams["streams"]
