@@ -342,7 +342,7 @@ async fn discovery_rejects_invalid_limits_and_protects_claimed_labels_across_cli
     let bound_instructions = agent_endpoint.instructions().expect("bound instructions");
     assert!(
         unbound_instructions.contains(
-            "registered tools on this endpoint: stream, subscription, publish, receive)."
+            "registered tools on this endpoint: stream, subscription, publish, purge, receive)."
         )
     );
     assert!(!unbound_instructions.contains("follow"));
@@ -354,7 +354,7 @@ async fn discovery_rejects_invalid_limits_and_protects_claimed_labels_across_cli
     assert!(unbound_instructions.contains("MINYMATON_URL / MINYMATON_CONFIG"));
     assert!(unbound_instructions.contains("harness-decoupled"));
     assert!(bound_instructions.contains(
-        "registered tools on this endpoint: stream, subscription, publish, receive, follow)."
+        "registered tools on this endpoint: stream, subscription, publish, purge, receive, follow)."
     ));
     assert!(bound_instructions.contains("instead of a receive loop"));
     assert!(bound_instructions.contains("wait false"));

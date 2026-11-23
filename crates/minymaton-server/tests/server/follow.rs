@@ -8,15 +8,6 @@ use serde_json::{Value, json};
 
 use crate::common::{Lifecycle, Server, message_ids, next_tool_change};
 
-const BASE_TOOLS: [&str; 6] = [
-    "publish",
-    "receive",
-    "stream",
-    "subscription",
-    "ack",
-    "follow",
-];
-
 fn modern() -> Lifecycle {
     Lifecycle::Discover(ProtocolVersion::V_2026_07_28)
 }
@@ -53,7 +44,12 @@ fn message_tools(list: &Value, agent: &str, stream: &str) -> Vec<(String, Value)
         .as_array()
         .expect("listed tools")
         .iter()
-        .filter(|tool| !BASE_TOOLS.contains(&tool["name"].as_str().expect("tool name")))
+        .filter(|tool| {
+            tool["name"]
+                .as_str()
+                .expect("tool name")
+                .starts_with("message_")
+        })
         .map(|tool| {
             let text = tool["description"].as_str().expect("message description");
             let (_, slot) = text
