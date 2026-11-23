@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS streams (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     last_sequence INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    last_published_at TEXT
 ) STRICT;
 CREATE TABLE IF NOT EXISTS events (
     stream_id INTEGER NOT NULL REFERENCES streams (id),
@@ -1307,11 +1308,11 @@ impl QueueStore for Store {
         let publisher = access.caller.as_deref();
         let limits = self.limits;
         let tx = self.write()?;
-        let (stream_id, last_sequence): (i64, i64) = tx
+        let (stream_id, last_sequence, previous_published_at): (i64, i64, Option<String>) = tx
             .query_row(
-                "SELECT id, last_sequence FROM streams WHERE name = ?1",
+                "SELECT id, last_sequence, last_published_at FROM streams WHERE name = ?1",
                 [stream],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| stream_not_found(stream))?;
@@ -1448,15 +1449,6 @@ impl QueueStore for Store {
         };
         let sequence = last_sequence + 1;
         let message_id = random_id(MESSAGE_PREFIX)?;
-        let previous_published_at = (last_sequence > 0)
-            .then(|| {
-                tx.query_row(
-                    "SELECT published_at FROM events WHERE stream_id = ?1 AND sequence = ?2",
-                    params![stream_id, last_sequence],
-                    |row| row.get::<_, String>(0),
-                )
-            })
-            .transpose()?;
         let published_at = monotonic_now(previous_published_at.as_deref())?;
         tx.execute(
             "INSERT INTO events (stream_id, sequence, message_id, published_at, payload, sender_label, recipient_label)
@@ -1485,8 +1477,8 @@ impl QueueStore for Store {
             )?;
         }
         tx.execute(
-            "UPDATE streams SET last_sequence = ?2 WHERE id = ?1",
-            params![stream_id, sequence],
+            "UPDATE streams SET last_sequence = ?2, last_published_at = ?3 WHERE id = ?1",
+            params![stream_id, sequence, published_at],
         )?;
         tx.execute(
             "INSERT INTO publishes (stream_id, idempotency_key, request_digest, sequence)
@@ -2102,7 +2094,32 @@ fn configure(conn: &Connection) -> Result<(), String> {
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|error| error.to_string())?;
     conn.execute_batch(SCHEMA)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    let has_last_published_at = conn
+        .prepare("PRAGMA table_info(streams)")
+        .map_err(|error| error.to_string())?
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?
+        .iter()
+        .any(|column| column == "last_published_at");
+    if !has_last_published_at {
+        conn.execute_batch("ALTER TABLE streams ADD COLUMN last_published_at TEXT")
+            .map_err(|error| error.to_string())?;
+    }
+    conn.execute(
+        "UPDATE streams
+         SET last_published_at = (
+             SELECT published_at FROM events
+             WHERE events.stream_id = streams.id
+               AND events.sequence = streams.last_sequence
+         )
+         WHERE last_published_at IS NULL AND last_sequence > 0",
+        [],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// The part of a stream a subscription has not yet committed past.
