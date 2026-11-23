@@ -1035,3 +1035,67 @@ async fn delivered_events_distinguish_broadcast_and_direct_recipients() {
             .any(|ev| ev["payload"]["msg"] == "for-alice")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivered_events_report_tool_and_payload_sender_labels() {
+    let server = Server::start().await;
+    let client = server.client(legacy()).await;
+    client.create_stream("orders").await;
+    let alice = client.create_subscription("orders", "alice").await;
+    let bob = client.create_subscription("orders", "bob").await;
+
+    client
+        .call(
+            "publish",
+            json!({
+                "stream": "orders",
+                "idempotency_key": "direct-sender",
+                "from": "alice",
+                "to": "bob",
+                "payload": {"text": "for-bob"},
+            }),
+        )
+        .await
+        .ok();
+    client
+        .publish(
+            "orders",
+            "broadcast-sender",
+            json!({"from": "alice", "text": "for-everyone"}),
+        )
+        .await;
+
+    let bob_batch = client
+        .call("receive", receive_args(&bob, 10, LIMIT, 0))
+        .await
+        .ok();
+    assert_eq!(bob_batch["status"], "events");
+    let bob_events = bob_batch["events"].as_array().unwrap();
+    assert_eq!(bob_events.len(), 2);
+    assert_eq!(
+        bob_events[0]["delivery"], "direct",
+        "tool-level route was not preserved: {bob_events:#?}"
+    );
+    assert_eq!(bob_events[0]["recipient"], "bob");
+    assert_eq!(bob_events[0]["sender"], "alice");
+    assert_eq!(bob_events[0]["payload"], json!({"text": "for-bob"}));
+    assert_eq!(
+        bob_events[1]["delivery"], "broadcast",
+        "payload route was not preserved: {bob_events:#?}"
+    );
+    assert!(
+        bob_events[1].get("recipient").is_none(),
+        "broadcast unexpectedly had a recipient: {bob_events:#?}"
+    );
+    assert_eq!(bob_events[1]["sender"], "alice");
+    assert_eq!(
+        bob_events[1]["payload"],
+        json!({"from": "alice", "text": "for-everyone"})
+    );
+
+    let alice_batch = client
+        .call("receive", receive_args(&alice, 10, LIMIT, 0))
+        .await
+        .ok();
+    assert_eq!(alice_batch["status"], "empty");
+}

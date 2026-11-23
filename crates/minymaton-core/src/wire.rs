@@ -137,10 +137,11 @@ pub(crate) fn widest_batch_bytes(
 }
 
 /// The size a result carrying only this payload, from this publisher and
-/// optional directed recipient, can reach on any delivery.
+/// optional sender and directed recipient, can reach on any delivery.
 pub(crate) fn widest_single_event_bytes(
     payload: &Value,
     publisher: Option<&str>,
+    sender: Option<&str>,
     recipient: Option<&str>,
 ) -> u64 {
     let event = EventEnvelope {
@@ -148,6 +149,7 @@ pub(crate) fn widest_single_event_bytes(
         sequence: u64::MAX,
         published_at: SAMPLE_TIMESTAMP.to_owned(),
         delivery: EventDelivery::from_recipient(recipient),
+        sender: sender.map(str::to_owned),
         recipient: recipient.map(str::to_owned),
         payload: payload.clone(),
         publisher: publisher.map(str::to_owned),
