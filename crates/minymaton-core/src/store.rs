@@ -18,7 +18,9 @@ use crate::api::{
     WaitReport,
 };
 use crate::error::{ErrorCode, ToolError};
-use crate::ids::{BATCH_PREFIX, HANDLE_PREFIX, MESSAGE_PREFIX, now, random_id, timestamp_key};
+use crate::ids::{
+    BATCH_PREFIX, HANDLE_PREFIX, MESSAGE_PREFIX, monotonic_now, now, random_id, timestamp_key,
+};
 use crate::policy::{
     self, Access, Claim, Limits, MemberWrite, Members, Membership, ProvisionWrite,
 };
@@ -1446,7 +1448,16 @@ impl QueueStore for Store {
         };
         let sequence = last_sequence + 1;
         let message_id = random_id(MESSAGE_PREFIX)?;
-        let published_at = now();
+        let previous_published_at = (last_sequence > 0)
+            .then(|| {
+                tx.query_row(
+                    "SELECT published_at FROM events WHERE stream_id = ?1 AND sequence = ?2",
+                    params![stream_id, last_sequence],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .transpose()?;
+        let published_at = monotonic_now(previous_published_at.as_deref())?;
         tx.execute(
             "INSERT INTO events (stream_id, sequence, message_id, published_at, payload, sender_label, recipient_label)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

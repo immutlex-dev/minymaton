@@ -62,5 +62,23 @@ pub(crate) fn timestamp_key(value: &str) -> Result<String, chrono::ParseError> {
         .to_rfc3339_opts(SecondsFormat::Nanos, true))
 }
 
+/// Uses the node clock, but never moves a stream's `published_at` backwards.
+pub(crate) fn monotonic_now(previous: Option<&str>) -> Result<String, ToolError> {
+    let current = now();
+    let Some(previous) = previous else {
+        return Ok(current);
+    };
+    let previous_key = timestamp_key(previous).map_err(|_| {
+        ToolError::internal("the stream's previous event timestamp is not valid RFC 3339")
+    })?;
+    let current_key = timestamp_key(&current)
+        .map_err(|_| ToolError::internal("the current timestamp is not valid RFC 3339"))?;
+    Ok(if previous_key > current_key {
+        previous.to_owned()
+    } else {
+        current
+    })
+}
+
 /// A timestamp of exactly the length `now` produces.
 pub(crate) const SAMPLE_TIMESTAMP: &str = "0000-00-00T00:00:00.000Z";
