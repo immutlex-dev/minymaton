@@ -16,6 +16,14 @@ async fn purge_refuses_non_monotonic_sqlite_history_atomically() {
     client
         .publish("non-monotonic", "older-second", json!({"phase": "older"}))
         .await;
+    client.create_stream("clock-step").await;
+    client
+        .publish(
+            "clock-step",
+            "future-before-restart",
+            json!({"phase": "seed"}),
+        )
+        .await;
     server.stop();
     let database = rusqlite::Connection::open(server.db_path()).expect("open SQLite fixture");
     database
@@ -34,11 +42,30 @@ async fn purge_refuses_non_monotonic_sqlite_history_atomically() {
             [],
         )
         .expect("set older timestamp on second sequence");
+    database
+        .execute(
+            "UPDATE events SET published_at = '2099-01-01T00:00:00.000Z'
+             WHERE stream_id = (SELECT id FROM streams WHERE name = 'clock-step')
+               AND sequence = 1",
+            [],
+        )
+        .expect("step the clock backwards relative to stored history");
     drop(database);
     server.restart().await;
     let client = server
         .client(Lifecycle::Initialize(ProtocolVersion::V_2025_11_25))
         .await;
+    let clock_step = client
+        .publish(
+            "clock-step",
+            "after-restart",
+            json!({"phase": "same-or-later"}),
+        )
+        .await;
+    assert_eq!(
+        clock_step["published_at"], "2099-01-01T00:00:00.000Z",
+        "a publish followed a backward clock step"
+    );
 
     let refused = client
         .call(
