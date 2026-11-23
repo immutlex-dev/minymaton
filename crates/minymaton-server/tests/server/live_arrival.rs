@@ -213,7 +213,7 @@ async fn arrival_works_on_every_approved_protocol_revision() {
         assert_eq!(receiver.negotiated(), lifecycle.requested());
         assert_eq!(
             receiver.tool_names(),
-            ["publish", "receive", "stream", "subscription"],
+            ["publish", "purge", "receive", "stream", "subscription"],
             "{lifecycle:?}"
         );
         let stream = format!("revision-{index}");
