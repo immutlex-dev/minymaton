@@ -2577,28 +2577,30 @@ fn purge_stream(
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut events = Vec::new();
-    let mut passed_cutoff = false;
+    let mut previous: Option<String> = None;
     for (sequence, message_id, published_at) in stored_events {
         let stored = timestamp_key(&published_at)
             .map_err(|_| ToolError::internal("a stored event timestamp is not valid RFC 3339"))?;
-        if stored.as_str() <= cutoff_key {
-            if passed_cutoff {
-                return Err(
-                    ToolError::invalid(format!(
-                        "stream {stream:?} has non-monotonic published_at values; purge refused before deleting anything"
-                    ))
-                    .with_details(json!({
-                        "stream": stream,
-                        "deleted_count": 0,
-                        "cutoff": cutoff_key,
-                        "reason": "eligible_message_follows_newer_message"
-                    })),
-                );
-            }
-            events.push((sequence, message_id, published_at));
-        } else {
-            passed_cutoff = true;
+        if previous
+            .as_deref()
+            .is_some_and(|previous| stored.as_str() < previous)
+        {
+            return Err(
+                ToolError::invalid(format!(
+                    "stream {stream:?} has non-monotonic published_at values; purge refused before deleting anything"
+                ))
+                .with_details(json!({
+                    "stream": stream,
+                    "deleted_count": 0,
+                    "cutoff": cutoff_key,
+                    "reason": "eligible_message_follows_newer_message"
+                })),
+            );
         }
+        if stored.as_str() <= cutoff_key {
+            events.push((sequence, message_id, published_at));
+        }
+        previous = Some(stored);
     }
     let deleted_count = u64::try_from(events.len()).unwrap_or(u64::MAX);
     if events.is_empty() {
