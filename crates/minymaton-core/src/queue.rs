@@ -18,11 +18,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use crate::api::{
-    AckToolResult, FollowArgs, FollowResult, PublishArgs, ReceiveArgs, ReceiveResult, StreamArgs,
-    StreamResult, SubscriptionArgs, SubscriptionResult, WaitEnd, WaitReport,
+    AckToolResult, FollowArgs, FollowResult, PublishArgs, PurgeArgs, PurgeResult, PurgedStream,
+    ReceiveArgs, ReceiveResult, StreamArgs, StreamResult, SubscriptionArgs, SubscriptionResult,
+    WaitEnd, WaitReport,
 };
 use crate::error::{ErrorCode, ToolError};
-use crate::ids::inbox_handle;
+use crate::ids::{inbox_handle, timestamp_key};
 use crate::ops::{OutputFormat, stream_to_string, subscription_to_string};
 use crate::policy::{self, Access, Limits, Membership};
 use crate::signals::{Signals, WaitGuard};
@@ -34,6 +35,7 @@ use crate::wire::{RESULT_LIMIT, fit_deleted_names, widest_single_event_bytes};
 
 /// Stream names, labels and idempotency keys are 1 to this many bytes.
 const NAME_LIMIT: usize = 128;
+const PURGE_STREAM_LIMIT: usize = 32;
 
 /// Subscription identity metadata is at most this many serialized JSON bytes.
 const METADATA_LIMIT: usize = 1024;
@@ -794,6 +796,60 @@ impl Queue {
             published.commit.is_some(),
             published.acked_handle,
         ))
+    }
+
+    /// Purges older messages from explicit streams and reports invalidated
+    /// pending batches. A purged batch ID cannot be acknowledged or released;
+    /// newer events remain and are sealed on the next receive.
+    pub async fn purge(&self, arguments: Value, access: &Access) -> Result<Value, ToolError> {
+        let PurgeArgs { cutoff, streams } = parse(arguments)?;
+        if streams.is_empty() {
+            return Err(ToolError::invalid("purge requires at least one stream"));
+        }
+        if streams.len() > PURGE_STREAM_LIMIT {
+            return Err(ToolError::invalid(format!(
+                "purge accepts at most {PURGE_STREAM_LIMIT} streams per call"
+            )));
+        }
+        let mut unique = HashSet::with_capacity(streams.len());
+        let mut resolved = Vec::with_capacity(streams.len());
+        for stream in streams {
+            check_name("streams", &stream)?;
+            let stream = policy::resolve_stream(Some(&stream), access)?.to_owned();
+            if !unique.insert(stream.clone()) {
+                return Err(ToolError::invalid(format!(
+                    "purge names stream {stream:?} more than once"
+                )));
+            }
+            resolved.push(stream);
+        }
+        let cutoff_key = timestamp_key(&cutoff).map_err(|error| {
+            ToolError::invalid(format!(
+                "cutoff must be an absolute RFC 3339 datetime with a timezone: {error}"
+            ))
+        })?;
+        let original_cutoff = cutoff.clone();
+        let purged = with_store_access(
+            &self.store,
+            &self.access_refresh,
+            access,
+            move |store, access| store.purge_events(&resolved, &cutoff_key, access),
+        )
+        .await?;
+        for stream in &purged {
+            self.signals.stream_access_changed(stream.stream_id);
+        }
+        Ok(crate::json(&PurgeResult::Purged {
+            cutoff: original_cutoff,
+            streams: purged
+                .into_iter()
+                .map(|stream| PurgedStream {
+                    stream: stream.stream,
+                    deleted_count: stream.deleted_count,
+                    invalidated_batches: stream.invalidated_batches,
+                })
+                .collect(),
+        }))
     }
 
     pub async fn prepare_description(

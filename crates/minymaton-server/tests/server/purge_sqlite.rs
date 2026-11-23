@@ -1,0 +1,121 @@
+use crate::common::{Lifecycle, RESULT_LIMIT, Server, payloads, receive_args};
+use rmcp::model::ProtocolVersion;
+use serde_json::json;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_refuses_non_monotonic_sqlite_history_atomically() {
+    let mut server = Server::start().await;
+    let client = server
+        .client(Lifecycle::Initialize(ProtocolVersion::V_2025_11_25))
+        .await;
+    client.create_stream("non-monotonic").await;
+    let handle = client
+        .create_subscription("non-monotonic", "reader")
+        .await;
+    client
+        .publish("non-monotonic", "newer-first", json!({"phase": "newer"}))
+        .await;
+    client
+        .publish("non-monotonic", "older-second", json!({"phase": "older"}))
+        .await;
+    server.stop();
+    let database = rusqlite::Connection::open(server.db_path()).expect("open SQLite fixture");
+    database
+        .execute(
+            "UPDATE events SET published_at = '2026-01-02T00:00:00.000Z'
+             WHERE stream_id = (SELECT id FROM streams WHERE name = 'non-monotonic')
+               AND sequence = 1",
+            [],
+        )
+        .expect("set newer timestamp on first sequence");
+    database
+        .execute(
+            "UPDATE events SET published_at = '2026-01-01T00:00:00.000Z'
+             WHERE stream_id = (SELECT id FROM streams WHERE name = 'non-monotonic')
+               AND sequence = 2",
+            [],
+        )
+        .expect("set older timestamp on second sequence");
+    drop(database);
+    server.restart().await;
+    let client = server
+        .client(Lifecycle::Initialize(ProtocolVersion::V_2025_11_25))
+        .await;
+
+    let refused = client
+        .call(
+            "purge",
+            json!({
+                "streams": ["non-monotonic"],
+                "cutoff": "2026-01-01T12:00:00Z",
+            }),
+        )
+        .await
+        .err();
+    assert_eq!(refused["code"], "invalid_arguments");
+    assert_eq!(refused["details"]["deleted_count"], 0);
+    assert_eq!(
+        refused["details"]["reason"],
+        "eligible_message_follows_newer_message"
+    );
+    let retained = client
+        .call(
+            "receive",
+            receive_args(&handle, 10, RESULT_LIMIT as u64, 0),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        payloads(&retained),
+        vec![json!({"phase": "newer"}), json!({"phase": "older"})]
+    );
+    client
+        .call(
+            "receive",
+            json!({
+                "handle": handle,
+                "max_events": 0,
+                "ack": retained["batch_id"],
+            }),
+        )
+        .await
+        .ok();
+
+    let no_op = client
+        .call(
+            "purge",
+            json!({
+                "streams": ["non-monotonic"],
+                "cutoff": "2025-12-31T23:59:59Z",
+            }),
+        )
+        .await
+        .ok();
+    assert_eq!(no_op["streams"][0]["deleted_count"], 0);
+    let purged = client
+        .call(
+            "purge",
+            json!({
+                "streams": ["non-monotonic"],
+                "cutoff": "9999-12-31T23:59:59Z",
+            }),
+        )
+        .await
+        .ok();
+    assert_eq!(purged["streams"][0]["deleted_count"], 2);
+    let empty = client
+        .call(
+            "receive",
+            receive_args(&handle, 10, RESULT_LIMIT as u64, 0),
+        )
+        .await
+        .ok();
+    assert_eq!(empty["status"], "empty");
+    let streams = client.call("stream", json!({"action": "list"})).await.ok();
+    assert!(
+        streams["streams"]
+            .as_array()
+            .expect("streams")
+            .contains(&json!("non-monotonic"))
+    );
+}

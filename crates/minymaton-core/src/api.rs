@@ -313,6 +313,34 @@ pub struct PublishArgs {
     pub claims: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PurgeArgs {
+    /// Absolute RFC 3339 instant. Every stored message at or before it is
+    /// eligible for deletion. An offset or `Z` is required.
+    pub cutoff: String,
+    /// Explicit streams to purge. Their streams and subscriptions remain.
+    pub streams: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct PurgedStream {
+    pub stream: String,
+    pub deleted_count: u64,
+    /// Pending batches removed because they intersected deleted messages.
+    /// Their batch IDs can no longer be acknowledged or delivered.
+    pub invalidated_batches: u64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PurgeResult {
+    Purged {
+        cutoff: String,
+        streams: Vec<PurgedStream>,
+    },
+}
+
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PublishResult {

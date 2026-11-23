@@ -13,7 +13,7 @@ use minymaton_core::api::{
 use minymaton_core::{
     Access, Admission, Admitted, AgentBindingRow, Batch, Bounds, DeletedStream,
     DeletedSubscription, Delivery, ErrorCode, Membership, Publication, Published, Queue,
-    QueueReader, QueueStore, Reader, Selection, Store, ToolError, inbox_uri,
+    PurgedStream, QueueReader, QueueStore, Reader, Selection, Store, ToolError, inbox_uri,
 };
 use rmcp::model::{ReadResourceResult, RequestId};
 use serde_json::{Value, json};
@@ -683,6 +683,16 @@ impl QueueStore for RecordingStore {
         self.record("sweep_idle_streams");
         self.inner
             .sweep_idle_streams(access, keep, waiting, pinned_stream)
+    }
+
+    fn purge_events(
+        &mut self,
+        streams: &[String],
+        cutoff_key: &str,
+        access: &Access,
+    ) -> Result<Vec<PurgedStream>, ToolError> {
+        self.record("purge_events");
+        self.inner.purge_events(streams, cutoff_key, access)
     }
 
     fn activate_enrollment(
