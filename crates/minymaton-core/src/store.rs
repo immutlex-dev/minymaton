@@ -2563,7 +2563,8 @@ fn purge_stream(
     check_access(tx, stream_id, access)?;
     let stored_events = {
         let mut statement = tx.prepare(
-            "SELECT sequence, message_id, published_at FROM events WHERE stream_id = ?1",
+            "SELECT sequence, message_id, published_at FROM events
+             WHERE stream_id = ?1 ORDER BY sequence",
         )?;
         statement
             .query_map([stream_id], |row| {
