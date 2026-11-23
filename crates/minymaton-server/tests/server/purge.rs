@@ -1,6 +1,4 @@
-use crate::common::{
-    Lifecycle, McpClient, RESULT_LIMIT, Server, payloads, receive_args,
-};
+use crate::common::{Lifecycle, McpClient, RESULT_LIMIT, Server, payloads, receive_args};
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 use rmcp::model::ProtocolVersion;
 use serde_json::{Value, json};
@@ -29,11 +27,7 @@ async fn publish_after(
     let mut at_or_before = 0;
     for index in 0..128 {
         let published = client
-            .publish(
-                stream,
-                &format!("{prefix}-{index}"),
-                payload.clone(),
-            )
+            .publish(stream, &format!("{prefix}-{index}"), payload.clone())
             .await;
         if published["published_at"].as_str().expect("published_at") > previous {
             return (published, at_or_before);
@@ -48,22 +42,13 @@ async fn purge_uses_an_absolute_cutoff_and_invalidates_pending_batches() {
     let server = Server::start().await;
     let client = server.client(modern()).await;
     client.create_stream("purge-orders").await;
-    let reader = client
-        .create_subscription("purge-orders", "reader")
-        .await;
+    let reader = client.create_subscription("purge-orders", "reader").await;
 
     let old = client
-        .publish(
-            "purge-orders",
-            "old",
-            json!({"phase": "equal cutoff"}),
-        )
+        .publish("purge-orders", "old", json!({"phase": "equal cutoff"}))
         .await;
     let pending = client
-        .call(
-            "receive",
-            receive_args(&reader, 10, RESULT_LIMIT as u64, 0),
-        )
+        .call("receive", receive_args(&reader, 10, RESULT_LIMIT as u64, 0))
         .await
         .ok();
     assert_eq!(pending["events"][0]["message_id"], old["message_id"]);
@@ -93,8 +78,7 @@ async fn purge_uses_an_absolute_cutoff_and_invalidates_pending_batches() {
         json!({"phase": "newer than cutoff"}),
     )
     .await;
-    let exact_cutoff =
-        offset_cutoff(old["published_at"].as_str().expect("published_at"), 0);
+    let exact_cutoff = offset_cutoff(old["published_at"].as_str().expect("published_at"), 0);
 
     let purged = client
         .call(
@@ -110,7 +94,9 @@ async fn purge_uses_an_absolute_cutoff_and_invalidates_pending_batches() {
     assert_eq!(purged["cutoff"], exact_cutoff);
     assert_eq!(purged["streams"][0]["stream"], "purge-orders");
     assert_eq!(
-        purged["streams"][0]["deleted_count"].as_u64().expect("count"),
+        purged["streams"][0]["deleted_count"]
+            .as_u64()
+            .expect("count"),
         same_millisecond + 1
     );
     assert_eq!(purged["streams"][0]["invalidated_batches"], 1);
@@ -129,10 +115,7 @@ async fn purge_uses_an_absolute_cutoff_and_invalidates_pending_batches() {
     assert_eq!(invalid_ack["code"], "invalid_ack");
 
     let retained = client
-        .call(
-            "receive",
-            receive_args(&reader, 10, RESULT_LIMIT as u64, 0),
-        )
+        .call("receive", receive_args(&reader, 10, RESULT_LIMIT as u64, 0))
         .await
         .ok();
     assert_eq!(
@@ -174,19 +157,11 @@ async fn purge_uses_an_absolute_cutoff_and_invalidates_pending_batches() {
         )
         .await
         .ok();
-    assert!(
-        kept["streams"][0]["deleted_count"]
-            .as_u64()
-            .expect("count")
-            >= 1
-    );
+    assert!(kept["streams"][0]["deleted_count"].as_u64().expect("count") >= 1);
     assert_eq!(kept["streams"][0]["invalidated_batches"], 0);
 
     let plus_one = client
-        .call(
-            "receive",
-            receive_args(&reader, 10, RESULT_LIMIT as u64, 0),
-        )
+        .call("receive", receive_args(&reader, 10, RESULT_LIMIT as u64, 0))
         .await
         .ok();
     assert_eq!(
@@ -219,9 +194,7 @@ async fn purge_uses_an_absolute_cutoff_and_invalidates_pending_batches() {
     assert_eq!(duplicate_ack["ack_result"]["outcome"], "already_acked");
 
     client.create_stream("purge-other").await;
-    let other_reader = client
-        .create_subscription("purge-other", "reader")
-        .await;
+    let other_reader = client.create_subscription("purge-other", "reader").await;
     client
         .publish(
             "purge-other",
@@ -293,9 +266,7 @@ async fn purge_uses_an_absolute_cutoff_and_invalidates_pending_batches() {
     assert_eq!(multi["streams"][1]["deleted_count"], 2);
 
     client.create_stream("purge-parked").await;
-    let parked_handle = client
-        .create_subscription("purge-parked", "parked")
-        .await;
+    let parked_handle = client.create_subscription("purge-parked", "parked").await;
     let suppressed = client
         .call(
             "publish",

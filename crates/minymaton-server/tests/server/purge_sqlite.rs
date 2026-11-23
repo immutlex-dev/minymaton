@@ -9,9 +9,7 @@ async fn purge_refuses_non_monotonic_sqlite_history_atomically() {
         .client(Lifecycle::Initialize(ProtocolVersion::V_2025_11_25))
         .await;
     client.create_stream("non-monotonic").await;
-    let handle = client
-        .create_subscription("non-monotonic", "reader")
-        .await;
+    let handle = client.create_subscription("non-monotonic", "reader").await;
     client
         .publish("non-monotonic", "newer-first", json!({"phase": "newer"}))
         .await;
@@ -59,10 +57,7 @@ async fn purge_refuses_non_monotonic_sqlite_history_atomically() {
         "eligible_message_follows_newer_message"
     );
     let retained = client
-        .call(
-            "receive",
-            receive_args(&handle, 10, RESULT_LIMIT as u64, 0),
-        )
+        .call("receive", receive_args(&handle, 10, RESULT_LIMIT as u64, 0))
         .await
         .ok();
     assert_eq!(
@@ -104,10 +99,7 @@ async fn purge_refuses_non_monotonic_sqlite_history_atomically() {
         .ok();
     assert_eq!(purged["streams"][0]["deleted_count"], 2);
     let empty = client
-        .call(
-            "receive",
-            receive_args(&handle, 10, RESULT_LIMIT as u64, 0),
-        )
+        .call("receive", receive_args(&handle, 10, RESULT_LIMIT as u64, 0))
         .await
         .ok();
     assert_eq!(empty["status"], "empty");

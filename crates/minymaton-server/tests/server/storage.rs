@@ -12,8 +12,8 @@ use minymaton_core::api::{
 };
 use minymaton_core::{
     Access, Admission, Admitted, AgentBindingRow, Batch, Bounds, DeletedStream,
-    DeletedSubscription, Delivery, ErrorCode, Membership, Publication, Published, Queue,
-    PurgedStream, QueueReader, QueueStore, Reader, Selection, Store, ToolError, inbox_uri,
+    DeletedSubscription, Delivery, ErrorCode, Membership, Publication, Published, PurgedStream,
+    Queue, QueueReader, QueueStore, Reader, Selection, Store, ToolError, inbox_uri,
 };
 use rmcp::model::{ReadResourceResult, RequestId};
 use serde_json::{Value, json};
