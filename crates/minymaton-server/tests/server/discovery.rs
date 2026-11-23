@@ -340,11 +340,9 @@ async fn discovery_rejects_invalid_limits_and_protects_claimed_labels_across_cli
         .await;
     let unbound_instructions = first.instructions().expect("unbound instructions");
     let bound_instructions = agent_endpoint.instructions().expect("bound instructions");
-    assert!(
-        unbound_instructions.contains(
-            "registered tools on this endpoint: stream, subscription, publish, purge, receive)."
-        )
-    );
+    assert!(unbound_instructions.contains(
+        "registered tools on this endpoint: stream, subscription, publish, purge, receive)."
+    ));
     assert!(!unbound_instructions.contains("follow"));
     assert!(!unbound_instructions.contains("message_*"));
     assert!(unbound_instructions.contains("smallest free agent-N"));
