@@ -24,15 +24,13 @@ async fn publish_after(
     prefix: &str,
     payload: Value,
 ) -> (Value, u64) {
-    let mut at_or_before = 0;
-    for index in 0..128 {
+    for (at_or_before, index) in (0..128).enumerate() {
         let published = client
             .publish(stream, &format!("{prefix}-{index}"), payload.clone())
             .await;
         if published["published_at"].as_str().expect("published_at") > previous {
-            return (published, at_or_before);
+            return (published, u64::try_from(at_or_before).unwrap_or(u64::MAX));
         }
-        at_or_before += 1;
     }
     panic!("the real server never advanced published_at beyond {previous}")
 }
