@@ -412,6 +412,9 @@ pub struct EventEnvelope {
     /// Whether this event was broadcast to the stream or directed to one subscriber.
     #[serde(default)]
     pub delivery: EventDelivery,
+    /// The sender subscription label supplied on publish or inferred from the payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
     /// The recipient subscription label when `delivery` is `"direct"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient: Option<String>,
