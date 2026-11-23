@@ -50,6 +50,13 @@ async fn purge_refuses_non_monotonic_sqlite_history_atomically() {
             [],
         )
         .expect("step the clock backwards relative to stored history");
+    database
+        .execute(
+            "UPDATE streams SET last_published_at = '2099-01-01T00:00:00.000Z'
+             WHERE name = 'clock-step'",
+            [],
+        )
+        .expect("persist the simulated stream clock");
     drop(database);
     server.restart().await;
     let client = server
