@@ -2562,8 +2562,9 @@ fn purge_stream(
     let stream_id = stream_id(tx, stream)?;
     check_access(tx, stream_id, access)?;
     let stored_events = {
-        let mut statement =
-            tx.prepare("SELECT sequence, message_id, published_at FROM events WHERE stream_id = ?1")?;
+        let mut statement = tx.prepare(
+            "SELECT sequence, message_id, published_at FROM events WHERE stream_id = ?1",
+        )?;
         statement
             .query_map([stream_id], |row| {
                 Ok((
@@ -2643,10 +2644,7 @@ fn purge_stream(
         {
             continue;
         }
-        tx.execute(
-            "DELETE FROM batch_aliases WHERE batch_row = ?1",
-            [batch_id],
-        )?;
+        tx.execute("DELETE FROM batch_aliases WHERE batch_row = ?1", [batch_id])?;
         tx.execute("DELETE FROM batches WHERE id = ?1", [batch_id])?;
     }
     for (sequence, message_id, _) in events {
