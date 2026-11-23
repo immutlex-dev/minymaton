@@ -27,7 +27,7 @@ pub use policy::{
 pub use queue::{AccessRefresher, Admitted, Delivery, Inbox, Queue, Waiter};
 pub use store::{
     Admission, AgentBindingRow, Batch, Bounds, DeletedStream, DeletedSubscription, Publication,
-    Published, QueueReader, QueueStore, Reader, Selection, Store,
+    Published, PurgedStream, QueueReader, QueueStore, Reader, Selection, Store,
 };
 pub use wire::RESULT_LIMIT;
 

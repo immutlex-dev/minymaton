@@ -1268,6 +1268,7 @@ dependencies = [
 name = "minymaton-core"
 version = "0.1.6"
 dependencies = [
+ "chrono",
  "getrandom 0.3.4",
  "humantime",
  "rmcp",
@@ -1311,6 +1312,7 @@ version = "0.1.6"
 dependencies = [
  "axum",
  "bytes",
+ "chrono",
  "ctrlc",
  "fs2",
  "futures",

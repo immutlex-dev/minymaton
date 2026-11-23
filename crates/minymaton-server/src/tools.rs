@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use minymaton_core::api::{
-    AckToolResult, FollowArgs, FollowResult, PublishArgs, PublishResult, ReceiveArgs,
-    ReceiveResult, StreamArgs, StreamResult, SubscriptionArgs, SubscriptionResult,
+    AckToolResult, FollowArgs, FollowResult, PublishArgs, PublishResult, PurgeArgs, PurgeResult,
+    ReceiveArgs, ReceiveResult, StreamArgs, StreamResult, SubscriptionArgs, SubscriptionResult,
 };
 use minymaton_core::{
     Access, Admitted, Delivery, ErrorCode, INBOX_PREFIX, OutputFormat, Queue, ToolError, agent_key,
@@ -785,6 +785,10 @@ impl ServerHandler for Minymaton {
                 Ok(access) => self.queue.publish(arguments, &access).await,
                 Err(error) => Err(error),
             },
+            "purge" => match self.access(&context.extensions) {
+                Ok(access) => self.queue.purge(arguments, &access).await,
+                Err(error) => Err(error),
+            },
             FOLLOW_TOOL if self.agent_route => {
                 let agent = agent_of(&context.extensions)
                     .ok_or_else(|| ErrorData::internal_error("the request names no agent", None))?;
@@ -848,6 +852,10 @@ fn tools() -> Vec<Tool> {
         tool::<PublishArgs, PublishResult>(
             "publish",
             "Publish one message, any JSON value, to a stream. Use a fresh idempotency_key for each message; a retry with the same key and payload returns the original result instead of publishing twice. Optional from (sender label) suppresses self-echo on that subscription; optional to (recipient label) delivers only to that subscription; optional ack (batch_id from a handled receive batch on this stream) acknowledges that batch atomically in the same transaction. Optional claims (the message_id of an earlier message on this stream, such as a job ask) claims it for from: only the first claim commits, and a later one fails with already_claimed naming the winner and commits nothing, its ack included.",
+        ),
+        tool::<PurgeArgs, PurgeResult>(
+            "purge",
+            "Permanently delete message history from explicit streams at or before cutoff, an absolute RFC 3339 datetime that must include a timezone. The caller must compute the cutoff; Minymaton has no relative duration, default, TTL or timer. Streams and subscriptions remain. Pending batches intersecting deleted messages are invalidated and reported in invalidated_batches: those old batch IDs can no longer be delivered or acknowledged, while newer messages remain and are resealed on a later receive.",
         ),
         tool::<ReceiveArgs, ReceiveResult>(
             "receive",

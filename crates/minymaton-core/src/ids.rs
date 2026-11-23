@@ -2,6 +2,8 @@
 
 use std::time::SystemTime;
 
+use chrono::{DateTime, SecondsFormat, Utc};
+
 use crate::error::ToolError;
 
 pub(crate) const HANDLE_PREFIX: &str = "sub_";
@@ -49,6 +51,15 @@ pub(crate) fn sample_id(prefix: &str) -> String {
 /// The current time in RFC 3339 with milliseconds, always 24 characters.
 pub(crate) fn now() -> String {
     humantime::format_rfc3339_millis(SystemTime::now()).to_string()
+}
+
+/// A fixed-width UTC key that sorts by instant, including arbitrary RFC 3339
+/// fractional precision and numeric offsets.
+pub(crate) fn timestamp_key(value: &str) -> Result<String, chrono::ParseError> {
+    let parsed: DateTime<chrono::FixedOffset> = DateTime::parse_from_rfc3339(value)?;
+    Ok(parsed
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(SecondsFormat::Nanos, true))
 }
 
 /// A timestamp of exactly the length `now` produces.

@@ -18,7 +18,7 @@ use crate::api::{
     WaitReport,
 };
 use crate::error::{ErrorCode, ToolError};
-use crate::ids::{BATCH_PREFIX, HANDLE_PREFIX, MESSAGE_PREFIX, now, random_id};
+use crate::ids::{BATCH_PREFIX, HANDLE_PREFIX, MESSAGE_PREFIX, now, random_id, timestamp_key};
 use crate::policy::{
     self, Access, Claim, Limits, MemberWrite, Members, Membership, ProvisionWrite,
 };
@@ -126,6 +126,14 @@ pub struct DeletedSubscription {
     pub subscription_id: i64,
     pub label: String,
     pub bound_agent: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PurgedStream {
+    pub stream_id: i64,
+    pub stream: String,
+    pub deleted_count: u64,
+    pub invalidated_batches: u64,
 }
 
 /// The queue's writes at the atomic queue-command boundary. Each method is one
@@ -263,6 +271,16 @@ pub trait QueueStore: Send {
         waiting: &HashSet<i64>,
         pinned_label: Option<&str>,
     ) -> Result<(String, Vec<DeletedSubscription>), ToolError>;
+
+    /// Deletes events published at or before `cutoff`, retaining streams and
+    /// subscriptions. Pending batches that intersect deleted history are
+    /// invalidated and their IDs become unacknowledgeable.
+    fn purge_events(
+        &mut self,
+        streams: &[String],
+        cutoff_key: &str,
+        access: &Access,
+    ) -> Result<Vec<PurgedStream>, ToolError>;
 
     /// Atomically verifies the expected active enrollment digest, provisions
     /// every bound channel in `channels`, and records `digest` as the active
@@ -1231,6 +1249,21 @@ impl QueueStore for Store {
         }
         tx.commit()?;
         Ok((deleted_names, deleted_streams))
+    }
+
+    fn purge_events(
+        &mut self,
+        streams: &[String],
+        cutoff_key: &str,
+        access: &Access,
+    ) -> Result<Vec<PurgedStream>, ToolError> {
+        let tx = self.write()?;
+        let mut purged = Vec::with_capacity(streams.len());
+        for stream in streams {
+            purged.push(purge_stream(&tx, stream, cutoff_key, access)?);
+        }
+        tx.commit()?;
+        Ok(purged)
     }
 
     fn activate_enrollment(
@@ -2517,6 +2550,128 @@ fn delete_stream_row_tx(tx: &Transaction<'_>, stream_id: i64) -> Result<DeletedS
         stream_id,
         subscription_ids,
         agent_keys,
+    })
+}
+
+fn purge_stream(
+    tx: &Transaction<'_>,
+    stream: &str,
+    cutoff_key: &str,
+    access: &Access,
+) -> Result<PurgedStream, ToolError> {
+    let stream_id = stream_id(tx, stream)?;
+    check_access(tx, stream_id, access)?;
+    let stored_events = {
+        let mut statement =
+            tx.prepare("SELECT sequence, message_id, published_at FROM events WHERE stream_id = ?1")?;
+        statement
+            .query_map([stream_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut events = Vec::new();
+    let mut passed_cutoff = false;
+    for (sequence, message_id, published_at) in stored_events {
+        let stored = timestamp_key(&published_at)
+            .map_err(|_| ToolError::internal("a stored event timestamp is not valid RFC 3339"))?;
+        if stored.as_str() <= cutoff_key {
+            if passed_cutoff {
+                return Err(
+                    ToolError::invalid(format!(
+                        "stream {stream:?} has non-monotonic published_at values; purge refused before deleting anything"
+                    ))
+                    .with_details(json!({
+                        "stream": stream,
+                        "deleted_count": 0,
+                        "cutoff": cutoff_key,
+                        "reason": "eligible_message_follows_newer_message"
+                    })),
+                );
+            }
+            events.push((sequence, message_id, published_at));
+        } else {
+            passed_cutoff = true;
+        }
+    }
+    let deleted_count = u64::try_from(events.len()).unwrap_or(u64::MAX);
+    if events.is_empty() {
+        return Ok(PurgedStream {
+            stream_id,
+            stream: stream.to_owned(),
+            deleted_count: 0,
+            invalidated_batches: 0,
+        });
+    }
+
+    let sequences: HashSet<i64> = events.iter().map(|(sequence, _, _)| *sequence).collect();
+    let batches = {
+        let mut statement = tx.prepare(
+            "SELECT b.id, b.first_sequence, b.last_sequence, b.acked_at
+             FROM batches b
+             JOIN subscriptions s ON s.id = b.subscription_id
+             WHERE s.stream_id = ?1 AND b.acked_at IS NULL",
+        )?;
+        statement
+            .query_map([stream_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?.is_some(),
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let invalidated = batches
+        .iter()
+        .filter(|(_, first, last, _)| {
+            sequences
+                .iter()
+                .any(|sequence| first <= sequence && sequence <= last)
+        })
+        .count();
+    let invalidated_batches = u64::try_from(invalidated).unwrap_or(u64::MAX);
+    for (batch_id, first, last, _) in batches {
+        if !sequences
+            .iter()
+            .any(|sequence| first <= *sequence && *sequence <= last)
+        {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM batch_aliases WHERE batch_row = ?1",
+            [batch_id],
+        )?;
+        tx.execute("DELETE FROM batches WHERE id = ?1", [batch_id])?;
+    }
+    for (sequence, message_id, _) in events {
+        tx.execute(
+            "DELETE FROM claims WHERE claimed_message_id = ?1 OR claim_message_id = ?1",
+            [&message_id],
+        )?;
+        tx.execute(
+            "DELETE FROM publishers WHERE stream_id = ?1 AND sequence = ?2",
+            params![stream_id, sequence],
+        )?;
+        tx.execute(
+            "DELETE FROM publishes WHERE stream_id = ?1 AND sequence = ?2",
+            params![stream_id, sequence],
+        )?;
+        tx.execute(
+            "DELETE FROM events WHERE stream_id = ?1 AND sequence = ?2",
+            params![stream_id, sequence],
+        )?;
+    }
+    Ok(PurgedStream {
+        stream_id,
+        stream: stream.to_owned(),
+        deleted_count,
+        invalidated_batches,
     })
 }
 

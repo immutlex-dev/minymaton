@@ -10,6 +10,8 @@ mod discovery;
 mod follow;
 mod live_arrival;
 mod push;
+mod purge;
+mod purge_sqlite;
 mod request_log;
 mod storage;
 mod sweep_and_cli;
