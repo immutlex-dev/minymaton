@@ -570,8 +570,8 @@ impl Store {
 
     /// Opens the queue database at `path`, creating and laying out a new one
     /// when `path` is missing or holds an empty database, in one transaction.
-    /// An existing database must hold exactly the objects [`SCHEMA`] lays
-    /// out, each laid out the same way: one laid out
+    /// An existing database's `sqlite_master` and `user_version` must match,
+    /// row for row, those of a database laid out from [`SCHEMA`]: one laid out
     /// otherwise, partly or in an older form, is refused before anything
     /// locks, lays out, prepares or checkpoints it, as
     /// [`Self::open_existing_with_limits`] refuses it. A correctly laid out
@@ -2214,10 +2214,11 @@ fn file_uri(path: &Path) -> Result<String, String> {
 /// What a database holds, as far as opening it as a queue is concerned.
 #[derive(Clone, Copy)]
 enum Layout {
-    /// No schema objects at all: a new database, ready to be laid out.
+    /// No schema objects and no schema version: a new database, ready to be
+    /// laid out.
     Empty,
-    /// Every table [`SCHEMA`] defines, with the same columns, keys, indexes
-    /// and foreign keys, and whether the default stream exists yet.
+    /// The schema [`SCHEMA`] lays out, declared identically, and whether the
+    /// default stream exists yet.
     Queue { default_stream: bool },
     /// Anything else: a partial, older or foreign layout.
     Other,
@@ -2225,27 +2226,14 @@ enum Layout {
 
 /// The [`Layout`] of `conn`, read without writing to it.
 fn queue_layout(conn: &Connection) -> rusqlite::Result<Layout> {
-    let objects: i64 =
-        conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))?;
-    if objects == 0 {
+    let found = Catalog::of(conn)?;
+    if found.objects.is_empty() && found.user_version == 0 {
         return Ok(Layout::Empty);
     }
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
-    if inventory(conn)? != inventory(&expected)? {
+    if found != Catalog::of(&expected)? {
         return Ok(Layout::Other);
-    }
-    let tables = expected
-        .prepare(
-            "SELECT name FROM sqlite_master \
-             WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
-        )?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for table in tables {
-        if table_shape(conn, &table)? != table_shape(&expected, &table)? {
-            return Ok(Layout::Other);
-        }
     }
     let default_stream = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM streams WHERE name = ?1)",
@@ -2255,68 +2243,30 @@ fn queue_layout(conn: &Connection) -> rusqlite::Result<Layout> {
     Ok(Layout::Queue { default_stream })
 }
 
-/// Every schema object `conn` holds beyond SQLite's own, by kind, name and
-/// table: an extra table, index, view or trigger sets a database apart from
-/// the queue as surely as a missing one.
-fn inventory(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    conn.prepare(
-        "SELECT type, name, tbl_name FROM sqlite_master \
-         WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY type, name",
-    )?
-    .query_map([], |row| {
-        Ok(format!(
-            "{}|{}|{}",
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?
-        ))
-    })?
-    .collect()
+/// Everything a database's schema says: its `user_version` and every row of
+/// `sqlite_master` but the page each object starts on, so that a missing,
+/// extra or differently declared table, column, index, view or trigger, or
+/// another schema version, sets a database apart from the queue.
+#[derive(PartialEq)]
+struct Catalog {
+    user_version: i64,
+    objects: Vec<(String, String, String, Option<String>)>,
 }
 
-/// The layout of `table` in `conn`: its kind, columns, indexes with their
-/// columns, and foreign keys. Empty when `conn` has no such table.
-fn table_shape(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
-    let mut shape = Vec::new();
-    for query in [
-        "SELECT type, ncol, wr, strict FROM pragma_table_list(?1) WHERE schema = 'main'",
-        "SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid",
-        "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete, \"match\" \
-         FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
-    ] {
-        shape.extend(shape_rows(conn, query, table)?);
+impl Catalog {
+    fn of(conn: &Connection) -> rusqlite::Result<Self> {
+        let user_version = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let objects = conn
+            .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Self {
+            user_version,
+            objects,
+        })
     }
-    shape.extend(shape_rows(
-        conn,
-        "SELECT name, \"unique\", origin, partial FROM pragma_index_list(?1) ORDER BY name",
-        table,
-    )?);
-    let indexes = conn
-        .prepare("SELECT name FROM pragma_index_list(?1) ORDER BY name")?
-        .query_map([table], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for index in indexes {
-        shape.extend(shape_rows(
-            conn,
-            "SELECT seqno, cid, name FROM pragma_index_info(?1) ORDER BY seqno",
-            &index,
-        )?);
-    }
-    Ok(shape)
-}
-
-/// Every row `query`, given `argument`, returns, each as one string.
-fn shape_rows(conn: &Connection, query: &str, argument: &str) -> rusqlite::Result<Vec<String>> {
-    let mut statement = conn.prepare(query)?;
-    let width = statement.column_count();
-    statement
-        .query_map([argument], |row| {
-            (0..width)
-                .map(|column| row.get_ref(column).map(|value| format!("{value:?}")))
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map(|values| values.join("|"))
-        })?
-        .collect()
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), String> {
