@@ -23,7 +23,7 @@ use crate::http::AuthController;
 use crate::request_log::RequestLog;
 
 const USAGE: &str = "usage: minymaton-server --listen 127.0.0.1:PORT --db PATH [--request-log FILE] [--description-stream NAME --description-subscription LABEL] [--delivery description|tools|description,tools] [--batch-bytes N] [--bearer-token-file FILE] [--max-retained-events-per-channel N] [--max-subscriptions-per-channel N] [--max-bound-channels N] [--max-enrolled-tokens N] [--max-sessions-per-principal N] [--max-concurrent-requests-per-principal N]
-       minymaton-server --retire-channel CHANNEL --db PATH
+       minymaton-server --retire-channel CHANNEL --db PATH (exits 3 if no stream is named CHANNEL)
        minymaton-server --activate-enrollment FILE [--expected-enrollment-digest HEX] --db PATH";
 
 /// Serves an already opened queue on a bound loopback listener, with the base
@@ -51,9 +51,29 @@ pub async fn serve(listener: tokio::net::TcpListener, queue: Queue) -> std::io::
     .await
 }
 
+/// The exit status of `--retire-channel CHANNEL` when no stream is named `CHANNEL`,
+/// for example because an earlier run already retired it.
+pub const EXIT_CHANNEL_NOT_FOUND: u8 = 3;
+
+/// Why [`run`] stopped, and the process exit status that reports it.
+#[derive(Debug)]
+pub struct Failure {
+    pub message: String,
+    pub exit_status: u8,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            exit_status: 1,
+        }
+    }
+}
+
 /// Runs the server until it fails. Once it is accepting connections it prints
 /// `listening on http://ADDRESS/mcp` as its first line on standard output.
-pub async fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), String> {
+pub async fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Failure> {
     run_with(arguments, None).await
 }
 
@@ -63,21 +83,21 @@ pub async fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Stri
 pub async fn run_on(
     listener: tokio::net::TcpListener,
     arguments: impl IntoIterator<Item = String>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     run_with(arguments, Some(listener)).await
 }
 
 async fn run_with(
     arguments: impl IntoIterator<Item = String>,
     bound: Option<tokio::net::TcpListener>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let args: Vec<String> = arguments.into_iter().collect();
     if bound.is_none()
         && args
             .first()
             .is_some_and(|arg| arg == "stream" || arg == "subscription")
     {
-        return cli::run(args).await;
+        return Ok(cli::run(args).await?);
     }
     let options = match Options::parse(args)? {
         Command::Serve(options) => options,
@@ -90,9 +110,16 @@ async fn run_with(
             limits,
             db,
         } => {
-            return activate_enrollment(token_file, expected_digest, limits, db).await;
+            return Ok(activate_enrollment(token_file, expected_digest, limits, db).await?);
         }
     };
+    Ok(serve_options(options, bound).await?)
+}
+
+async fn serve_options(
+    options: Options,
+    bound: Option<tokio::net::TcpListener>,
+) -> Result<(), String> {
     let listen = match &bound {
         Some(listener) => listener
             .local_addr()
@@ -247,12 +274,22 @@ fn spawn_sighup_reload(
     Ok(())
 }
 
-async fn retire_channel(channel: String, db: PathBuf) -> Result<(), String> {
-    let queue = Queue::open(&db)?;
+async fn retire_channel(channel: String, db: PathBuf) -> Result<(), Failure> {
+    // Opening a missing or uninitialized SQLite database would prepare it, and
+    // the retirement would then report the channel as absent, as if retired.
+    let queue = Queue::open_existing_with_limits(&db, Limits::default())
+        .map_err(|error| format!("cannot retire channel {channel:?}: {error}"))?;
     queue
         .delete_stream(&channel)
         .await
-        .map_err(|error| format!("cannot retire channel {channel:?}: {}", error.message))?;
+        .map_err(|error| Failure {
+            message: format!("cannot retire channel {channel:?}: {}", error.message),
+            exit_status: if error.code == minymaton_core::ErrorCode::StreamNotFound {
+                EXIT_CHANNEL_NOT_FOUND
+            } else {
+                1
+            },
+        })?;
     println!("retired channel {channel}");
     Ok(())
 }

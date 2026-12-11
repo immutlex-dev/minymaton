@@ -108,6 +108,14 @@ impl Queue {
         Ok(Self::with_backend(Box::new(store), Box::new(reader)))
     }
 
+    /// The SQLite backend on a database that already holds the queue schema;
+    /// see [`Store::open_existing_with_limits`].
+    pub fn open_existing_with_limits(path: &Path, limits: Limits) -> Result<Self, String> {
+        let store = Store::open_existing_with_limits(path, limits)?;
+        let reader = Reader::open(path)?;
+        Ok(Self::with_backend(Box::new(store), Box::new(reader)))
+    }
+
     /// A queue over any backend. `reader` must observe every command `store`
     /// has committed by the time that command returns.
     pub fn with_backend(store: Box<dyn QueueStore>, reader: Box<dyn QueueReader>) -> Self {

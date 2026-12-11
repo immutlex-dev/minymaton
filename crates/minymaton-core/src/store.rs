@@ -568,28 +568,34 @@ impl Store {
     }
 
     pub fn open_with_limits(path: &Path, limits: Limits) -> Result<Self, String> {
-        let mut lock_os = path.as_os_str().to_os_string();
-        lock_os.push("-lock");
-        let lock_path = std::path::PathBuf::from(lock_os);
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|error| format!("cannot open lock {}: {error}", lock_path.display()))?;
-        lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => format!(
-                "SQLite database {} is locked by a running server; stop the server before running this command",
-                path.display()
-            ),
-            std::fs::TryLockError::Error(io_err) => {
-                format!("cannot lock {}: {io_err}", lock_path.display())
-            }
-        })?;
+        let lock = lock_queue(path)?;
         let conn = Connection::open(path)
             .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
         configure(&conn).map_err(|error| format!("cannot prepare {}: {error}", path.display()))?;
+        Ok(Self {
+            conn,
+            limits,
+            _lock: Some(lock),
+        })
+    }
+
+    /// Opens the queue database at `path` only if it already holds the whole
+    /// queue schema and the default stream. The check runs on the one writable
+    /// connection the store then keeps, opened without create, so a missing,
+    /// empty or partially initialized database is refused unchanged: nothing
+    /// creates the file, its lock, or any schema.
+    pub fn open_existing_with_limits(path: &Path, limits: Limits) -> Result<Self, String> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        let initialized = queue_initialized(&conn)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if !initialized {
+            return Err(format!("{} holds no Minymaton queue", path.display()));
+        }
+        let lock = lock_queue(path)?;
+        configure_connection(&conn)
+            .map_err(|error| format!("cannot prepare {}: {error}", path.display()))?;
         Ok(Self {
             conn,
             limits,
@@ -1125,7 +1131,18 @@ impl QueueStore for Store {
 
     fn delete_stream(&mut self, name: &str) -> Result<DeletedStream, ToolError> {
         let tx = self.write()?;
-        let stream_id = stream_id(&tx, name)?;
+        let stream_id = match stream_id(&tx, name) {
+            Err(error) if error.code == ErrorCode::StreamNotFound => {
+                return Err(match stream_id(&tx, DEFAULT_STREAM) {
+                    Ok(_) => error,
+                    Err(missing) if missing.code == ErrorCode::StreamNotFound => {
+                        queue_not_initialized("the database")
+                    }
+                    Err(other) => other,
+                });
+            }
+            found => found?,
+        };
         let existing_members = stream_members_on(&tx, stream_id)?;
         policy::check_retire_channel(name, &existing_members)?;
         let deleted = delete_stream_row_tx(&tx, stream_id)?;
@@ -2072,7 +2089,72 @@ fn without_attempt(mut read: serde_json::Value) -> Result<serde_json::Value, Too
     Ok(read)
 }
 
-fn configure(conn: &Connection) -> Result<(), String> {
+/// Takes the exclusive `<path>-lock` that keeps one process on a database.
+fn lock_queue(path: &Path) -> Result<std::fs::File, String> {
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push("-lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| format!("cannot open lock {}: {error}", lock_path.display()))?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => format!(
+            "SQLite database {} is locked by a running server; stop the server before running this command",
+            path.display()
+        ),
+        std::fs::TryLockError::Error(io_err) => {
+            format!("cannot lock {}: {io_err}", lock_path.display())
+        }
+    })?;
+    Ok(lock)
+}
+
+/// Whether `conn` holds every table and index of [`SCHEMA`], the
+/// `last_published_at` column, and the default stream.
+fn queue_initialized(conn: &Connection) -> rusqlite::Result<bool> {
+    for name in schema_objects() {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = ?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !present {
+            return Ok(false);
+        }
+    }
+    let has_last_published_at: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('streams') WHERE name = 'last_published_at')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_last_published_at {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM streams WHERE name = ?1)",
+        [DEFAULT_STREAM],
+        |row| row.get(0),
+    )
+}
+
+/// The tables and indexes [`SCHEMA`] creates.
+fn schema_objects() -> impl Iterator<Item = &'static str> {
+    SCHEMA.split(';').filter_map(|statement| {
+        let rest = statement.trim_start().strip_prefix("CREATE ")?;
+        let rest = rest.strip_prefix("UNIQUE ").unwrap_or(rest);
+        let rest = rest
+            .strip_prefix("TABLE IF NOT EXISTS ")
+            .or_else(|| rest.strip_prefix("INDEX IF NOT EXISTS "))?;
+        rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+    })
+}
+
+fn configure_connection(conn: &Connection) -> Result<(), String> {
     conn.busy_timeout(Duration::ZERO)
         .map_err(|error| error.to_string())?;
     let mode: String = conn
@@ -2093,6 +2175,11 @@ fn configure(conn: &Connection) -> Result<(), String> {
     }
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn configure(conn: &Connection) -> Result<(), String> {
+    configure_connection(conn)?;
     conn.execute_batch(SCHEMA)
         .map_err(|error| error.to_string())?;
     let has_last_published_at = conn
@@ -2710,6 +2797,14 @@ fn stream_id(conn: &Connection, name: &str) -> Result<i64, ToolError> {
     })
     .optional()?
     .ok_or_else(|| stream_not_found(name))
+}
+
+/// Storage without the default stream every served or enrolled queue creates
+/// holds no queue, so a channel missing from it is not reported as absent.
+fn queue_not_initialized(storage: &str) -> ToolError {
+    ToolError::invalid(format!(
+        "{storage} holds no Minymaton queue: its default stream {DEFAULT_STREAM:?} is missing"
+    ))
 }
 
 fn stream_not_found(name: &str) -> ToolError {
