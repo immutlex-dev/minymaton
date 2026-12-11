@@ -613,6 +613,77 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
         String::from_utf8_lossy(&retired.stderr)
     );
 
+    // Retiring it again reports the missing channel with its own exit status;
+    // refusing an open stream above is an ordinary failure.
+    let again = server.run_admin(&["--retire-channel", "trial-a"]);
+    assert_eq!(
+        again.status.code(),
+        Some(i32::from(minymaton_server::EXIT_CHANNEL_NOT_FOUND)),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(refuse_agents.status.code(), Some(1));
+
+    // A missing or uninitialized database is an ordinary failure, never read as
+    // an already retired channel, and retiring against it leaves it untouched.
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let absent = elsewhere.path().join("absent.db");
+    let empty = elsewhere.path().join("empty.db");
+    std::fs::write(&empty, b"").expect("create an empty database file");
+    // Only the streams table, holding the default stream: the rest of the
+    // schema is missing, so retiring must neither add it nor touch the file.
+    let partial = elsewhere.path().join("partial.db");
+    {
+        let conn = rusqlite::Connection::open(&partial).expect("create partial.db");
+        conn.execute_batch(
+            "CREATE TABLE streams (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, \
+             last_sequence INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO streams (name) VALUES ('agents');",
+        )
+        .expect("write a partial schema");
+    }
+    let partial_bytes = std::fs::read(&partial).expect("read partial.db");
+    for db in [&absent, &empty, &partial] {
+        let refused = server.run_admin(&[
+            "--retire-channel",
+            "trial-a",
+            "--db",
+            db.to_str().expect("utf-8 path"),
+        ]);
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    }
+    assert!(!absent.exists(), "retire created {}", absent.display());
+    assert_eq!(std::fs::metadata(&empty).expect("empty.db").len(), 0);
+    assert!(
+        std::fs::read(&partial).expect("read partial.db") == partial_bytes,
+        "retire changed partial.db"
+    );
+    let tables: Vec<String> =
+        rusqlite::Connection::open_with_flags(&partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("reopen partial.db")
+            .prepare("SELECT name FROM sqlite_master ORDER BY name")
+            .expect("list the partial schema")
+            .query_map([], |row| row.get(0))
+            .expect("read the partial schema")
+            .collect::<Result<_, _>>()
+            .expect("collect the partial schema");
+    assert_eq!(tables, ["sqlite_autoindex_streams_1", "streams"]);
+    let mut left: Vec<_> = std::fs::read_dir(elsewhere.path())
+        .expect("list the database directory")
+        .map(|entry| entry.expect("directory entry").file_name())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["empty.db", "partial.db"],
+        "retire created files beside the databases"
+    );
+
     // Re-activating enrollment re-provisions `trial-a` with a clean slate.
     let reenrolled = server.run_admin(&[
         "--activate-enrollment",

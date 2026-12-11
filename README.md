@@ -652,7 +652,7 @@ not make it optional for every action.
 | `--batch-bytes N` | Largest batch carried in one tool (default 16384). Set it above 16384 to carry a backlog in one tool |
 | `--bearer-token-file FILE` | Require `Authorization: Bearer <token>` on `/mcp` and `/mcp/agent/<name>`. File contains `CALLER<TAB>TOKEN`, `CALLER<TAB>TOKEN<TAB>CHANNEL`, or `TOKEN` lines (`>= 32` bytes per token, `[A-Za-z0-9._-]` for `CALLER` and `CHANNEL`); only SHA-256 digests are retained in memory. Reloads on `SIGHUP` (Unix) |
 | `--activate-enrollment FILE` | Validate `FILE`, provision its bound channels, conditionally update the stored enrollment digest (`--expected-enrollment-digest HEX`), print the new 64-character hex SHA-256 digest, and exit |
-| `--retire-channel CHANNEL` | Fence and delete `CHANNEL` and all of its events, batches, subscriptions and idempotency records, then exit |
+| `--retire-channel CHANNEL` | Fence and delete `CHANNEL` and all of its events, batches, subscriptions and idempotency records, then exit. Exits `3` if no stream is named `CHANNEL` (for example, already retired) and `1` on any other failure |
 | `--max-retained-events-per-channel N` | Bound retained events per stream/channel by evicting the oldest events beyond `N` (default `1024`) |
 | `--max-subscriptions-per-channel N` | Maximum subscriptions per stream/channel (default `16`) |
 | `--max-bound-channels N` | Maximum provisioned bound channels (default `256`) |
