@@ -667,7 +667,8 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
     let older = well_formed.with_file_name("older.db");
     let older_wal = well_formed.with_file_name("older-wal.db");
     let unstarted = well_formed.with_file_name("unstarted.db");
-    for copy in [&older, &older_wal, &unstarted] {
+    let extended = well_formed.with_file_name("extended.db");
+    for copy in [&older, &older_wal, &unstarted, &extended] {
         std::fs::copy(&well_formed, copy).expect("copy the queue");
     }
     rusqlite::Connection::open(&older)
@@ -687,6 +688,11 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
                 .expect("copy the database and its WAL files");
         }
     }
+    // A whole queue carrying one schema object the queue never defines.
+    rusqlite::Connection::open(&extended)
+        .expect("open extended.db")
+        .execute_batch("CREATE TRIGGER extra AFTER INSERT ON events BEGIN SELECT 1; END;")
+        .expect("add a trigger");
     rusqlite::Connection::open(&unstarted)
         .expect("open unstarted.db")
         .execute_batch(
@@ -755,7 +761,14 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
     }
     // Serving refuses an older or malformed queue just as retiring does:
     // it exits before it listens, and leaves the database untouched.
-    for db in [&older, &older_live, &malformed, &malformed_wal, &partial] {
+    for db in [
+        &older,
+        &older_live,
+        &extended,
+        &malformed,
+        &malformed_wal,
+        &partial,
+    ] {
         let before = database_files(db);
         for retire in [true, false] {
             let refused = if retire {

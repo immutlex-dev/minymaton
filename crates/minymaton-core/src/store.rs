@@ -30,14 +30,14 @@ use crate::wire::{
 };
 
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS streams (
+CREATE TABLE streams (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     last_sequence INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     last_published_at TEXT
 ) STRICT;
-CREATE TABLE IF NOT EXISTS events (
+CREATE TABLE events (
     stream_id INTEGER NOT NULL REFERENCES streams (id),
     sequence INTEGER NOT NULL,
     message_id TEXT NOT NULL UNIQUE,
@@ -47,14 +47,14 @@ CREATE TABLE IF NOT EXISTS events (
     recipient_label TEXT,
     PRIMARY KEY (stream_id, sequence)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS publishes (
+CREATE TABLE publishes (
     stream_id INTEGER NOT NULL REFERENCES streams (id),
     idempotency_key TEXT NOT NULL,
     request_digest BLOB NOT NULL,
     sequence INTEGER NOT NULL,
     PRIMARY KEY (stream_id, idempotency_key)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS subscriptions (
+CREATE TABLE subscriptions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     handle TEXT NOT NULL UNIQUE,
     stream_id INTEGER NOT NULL REFERENCES streams (id),
@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     metadata TEXT,
     UNIQUE (stream_id, label)
 ) STRICT;
-CREATE TABLE IF NOT EXISTS batches (
+CREATE TABLE batches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id TEXT NOT NULL UNIQUE,
     subscription_id INTEGER NOT NULL REFERENCES subscriptions (id),
@@ -76,41 +76,41 @@ CREATE TABLE IF NOT EXISTS batches (
     sealed_at TEXT NOT NULL,
     acked_at TEXT
 ) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS batches_one_pending
+CREATE UNIQUE INDEX batches_one_pending
     ON batches (subscription_id) WHERE acked_at IS NULL;
-CREATE TABLE IF NOT EXISTS batch_aliases (
+CREATE TABLE batch_aliases (
     batch_id TEXT PRIMARY KEY,
     batch_row INTEGER NOT NULL REFERENCES batches (id),
     last_sequence INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS agents (
+CREATE TABLE agents (
     name TEXT PRIMARY KEY,
     subscription_id INTEGER NOT NULL REFERENCES subscriptions (id)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS agent_subscriptions (
+CREATE TABLE agent_subscriptions (
     subscription_id INTEGER PRIMARY KEY REFERENCES subscriptions (id),
     agent TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS stream_members (
+CREATE TABLE stream_members (
     stream_id INTEGER NOT NULL REFERENCES streams (id),
     caller TEXT NOT NULL,
     PRIMARY KEY (stream_id, caller)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS publishers (
+CREATE TABLE publishers (
     stream_id INTEGER NOT NULL,
     sequence INTEGER NOT NULL,
     publisher TEXT NOT NULL,
     PRIMARY KEY (stream_id, sequence),
     FOREIGN KEY (stream_id, sequence) REFERENCES events (stream_id, sequence)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS claims (
+CREATE TABLE claims (
     claimed_message_id TEXT PRIMARY KEY REFERENCES events (message_id),
     stream_id INTEGER NOT NULL REFERENCES streams (id),
     claim_message_id TEXT NOT NULL REFERENCES events (message_id),
     claimed_by TEXT NOT NULL,
     publisher TEXT
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS enrollment (
+CREATE TABLE enrollment (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     digest BLOB NOT NULL
 ) STRICT, WITHOUT ROWID;
@@ -569,8 +569,9 @@ impl Store {
     }
 
     /// Opens the queue database at `path`, creating and laying out a new one
-    /// when `path` is missing or holds an empty database. An existing
-    /// database must already be laid out exactly as [`SCHEMA`]: one laid out
+    /// when `path` is missing or holds an empty database, in one transaction.
+    /// An existing database must hold exactly the objects [`SCHEMA`] lays
+    /// out, each laid out the same way: one laid out
     /// otherwise, partly or in an older form, is refused before anything
     /// locks, lays out, prepares or checkpoints it, as
     /// [`Self::open_existing_with_limits`] refuses it. A correctly laid out
@@ -620,24 +621,32 @@ impl Store {
         if !existing {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
-        let conn = Connection::open_with_flags(path, flags)
+        let mut conn = Connection::open_with_flags(path, flags)
             .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-        let checkpoint_on_close = |checkpoint: bool| {
+        let checkpoint_on_close = |conn: &Connection, checkpoint: bool| {
             conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, !checkpoint)
                 .map_err(|error| format!("cannot prepare {}: {error}", path.display()))
         };
         // Under the lock, the connection the store keeps must see the same
         // queue; until it does, closing it must not checkpoint the log.
-        checkpoint_on_close(false)?;
-        if !admitted(layout(&conn)?) {
+        checkpoint_on_close(&conn, false)?;
+        let found = layout(&conn)?;
+        if !admitted(found) {
             return Err(refused());
         }
-        checkpoint_on_close(true)?;
+        checkpoint_on_close(&conn, true)?;
         configure_connection(&conn)
             .map_err(|error| format!("cannot prepare {}: {error}", path.display()))?;
-        if !existing {
-            conn.execute_batch(SCHEMA)
-                .map_err(|error| format!("cannot prepare {}: {error}", path.display()))?;
+        if matches!(found, Layout::Empty) {
+            // One transaction lays out the whole schema, so no crash can
+            // leave a partial queue behind.
+            let prepare =
+                |error: rusqlite::Error| format!("cannot prepare {}: {error}", path.display());
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(prepare)?;
+            tx.execute_batch(SCHEMA).map_err(prepare)?;
+            tx.commit().map_err(prepare)?;
         }
         Ok(Self {
             conn,
@@ -2223,6 +2232,9 @@ fn queue_layout(conn: &Connection) -> rusqlite::Result<Layout> {
     }
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
+    if inventory(conn)? != inventory(&expected)? {
+        return Ok(Layout::Other);
+    }
     let tables = expected
         .prepare(
             "SELECT name FROM sqlite_master \
@@ -2241,6 +2253,25 @@ fn queue_layout(conn: &Connection) -> rusqlite::Result<Layout> {
         |row| row.get(0),
     )?;
     Ok(Layout::Queue { default_stream })
+}
+
+/// Every schema object `conn` holds beyond SQLite's own, by kind, name and
+/// table: an extra table, index, view or trigger sets a database apart from
+/// the queue as surely as a missing one.
+fn inventory(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(
+        "SELECT type, name, tbl_name FROM sqlite_master \
+         WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY type, name",
+    )?
+    .query_map([], |row| {
+        Ok(format!(
+            "{}|{}|{}",
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?
+        ))
+    })?
+    .collect()
 }
 
 /// The layout of `table` in `conn`: its kind, columns, indexes with their
