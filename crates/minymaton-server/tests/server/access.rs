@@ -642,8 +642,63 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
         )
         .expect("write a partial schema");
     }
-    let partial_bytes = std::fs::read(&partial).expect("read partial.db");
-    for db in [&absent, &empty, &partial] {
+    // Every table and index the queue names, but `events` lacks a column:
+    // once with the database closed in WAL mode, once with its `-wal` and
+    // `-shm` still holding the change, and once with only the `-wal`.
+    let well_formed = elsewhere.path().join("fixture").join("queue.db");
+    std::fs::create_dir(well_formed.parent().expect("fixture directory"))
+        .expect("create the fixture directory");
+    let enrolled = server.run_admin(&[
+        "--activate-enrollment",
+        server.token_file().to_str().expect("utf8 token file"),
+        "--db",
+        well_formed.to_str().expect("utf-8 path"),
+    ]);
+    assert!(
+        enrolled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enrolled.stderr)
+    );
+    let malformed = elsewhere.path().join("malformed.db");
+    std::fs::copy(&well_formed, &malformed).expect("copy the queue");
+    rusqlite::Connection::open(&malformed)
+        .expect("open malformed.db")
+        .execute_batch("ALTER TABLE events DROP COLUMN recipient_label")
+        .expect("drop an events column");
+    let malformed_wal = elsewhere.path().join("malformed-wal.db");
+    let malformed_no_shm = elsewhere.path().join("malformed-no-shm.db");
+    let whole_wal = well_formed.with_file_name("whole-wal.db");
+    {
+        let conn = rusqlite::Connection::open(&well_formed).expect("open the queue");
+        let copy_with_wal = |to: &std::path::Path, suffixes: &[&str]| {
+            for suffix in suffixes {
+                std::fs::copy(sidecar(&well_formed, suffix), sidecar(to, suffix))
+                    .expect("copy the database and its WAL files");
+            }
+        };
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             PRAGMA user_version = 7;",
+        )
+        .expect("write a page to the WAL");
+        copy_with_wal(&whole_wal, &["", "-wal", "-shm"]);
+        conn.execute_batch("ALTER TABLE events DROP COLUMN recipient_label")
+            .expect("drop an events column in the WAL");
+        copy_with_wal(&malformed_wal, &["", "-wal", "-shm"]);
+        // The log without its shared-memory index: the main file alone
+        // still holds the whole queue.
+        copy_with_wal(&malformed_no_shm, &["", "-wal"]);
+    }
+    let fixtures = [
+        &absent,
+        &empty,
+        &partial,
+        &malformed,
+        &malformed_wal,
+        &malformed_no_shm,
+    ];
+    let before: Vec<_> = fixtures.iter().map(|db| database_files(db)).collect();
+    for db in fixtures {
         let refused = server.run_admin(&[
             "--retire-channel",
             "trial-a",
@@ -653,16 +708,35 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
         assert_eq!(
             refused.status.code(),
             Some(1),
-            "{}",
+            "{}: {}",
+            db.display(),
             String::from_utf8_lossy(&refused.stderr)
+        );
+    }
+    for (db, before) in fixtures.iter().zip(before) {
+        assert!(
+            database_files(db) == before,
+            "retire changed {} or its WAL files",
+            db.display()
+        );
+    }
+    // The whole queue read through its WAL still retires, then reports absence.
+    for expected in [0, i32::from(minymaton_server::EXIT_CHANNEL_NOT_FOUND)] {
+        let retired = server.run_admin(&[
+            "--retire-channel",
+            "trial-a",
+            "--db",
+            whole_wal.to_str().expect("utf-8 path"),
+        ]);
+        assert_eq!(
+            retired.status.code(),
+            Some(expected),
+            "{}",
+            String::from_utf8_lossy(&retired.stderr)
         );
     }
     assert!(!absent.exists(), "retire created {}", absent.display());
     assert_eq!(std::fs::metadata(&empty).expect("empty.db").len(), 0);
-    assert!(
-        std::fs::read(&partial).expect("read partial.db") == partial_bytes,
-        "retire changed partial.db"
-    );
     let tables: Vec<String> =
         rusqlite::Connection::open_with_flags(&partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("reopen partial.db")
@@ -680,7 +754,17 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
     left.sort();
     assert_eq!(
         left,
-        ["empty.db", "partial.db"],
+        [
+            "empty.db",
+            "fixture",
+            "malformed-no-shm.db",
+            "malformed-no-shm.db-wal",
+            "malformed-wal.db",
+            "malformed-wal.db-shm",
+            "malformed-wal.db-wal",
+            "malformed.db",
+            "partial.db"
+        ],
         "retire created files beside the databases"
     );
 
@@ -826,4 +910,20 @@ async fn agent_tool_list_watcher_notifies_on_visibility_revoke_regrant_and_delet
         .publish("secrets", "sec-2", json!({"msg": "after-refollow"}))
         .await;
     next_tool_change(&mut changes).await;
+}
+
+/// `db` with `suffix` appended, as SQLite names a database's WAL files.
+fn sidecar(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = db.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+/// The bytes of `db` and of its `-wal`, `-shm` and `-lock` files, each `None`
+/// when absent.
+fn database_files(db: &std::path::Path) -> Vec<Option<Vec<u8>>> {
+    ["", "-wal", "-shm", "-lock", "-journal"]
+        .into_iter()
+        .map(|suffix| std::fs::read(sidecar(db, suffix)).ok())
+        .collect()
 }
