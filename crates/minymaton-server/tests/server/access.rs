@@ -661,6 +661,39 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
     );
     let malformed = elsewhere.path().join("malformed.db");
     std::fs::copy(&well_formed, &malformed).expect("copy the queue");
+    // A queue from before streams gained `last_published_at`, closed and
+    // with its WAL files live, and a whole queue whose first enrollment
+    // stopped before it created the default stream.
+    let older = well_formed.with_file_name("older.db");
+    let older_wal = well_formed.with_file_name("older-wal.db");
+    let unstarted = well_formed.with_file_name("unstarted.db");
+    for copy in [&older, &older_wal, &unstarted] {
+        std::fs::copy(&well_formed, copy).expect("copy the queue");
+    }
+    rusqlite::Connection::open(&older)
+        .expect("open older.db")
+        .execute_batch("ALTER TABLE streams DROP COLUMN last_published_at")
+        .expect("drop last_published_at");
+    let older_live = well_formed.with_file_name("older-live.db");
+    {
+        let conn = rusqlite::Connection::open(&older_wal).expect("open older-wal.db");
+        conn.execute_batch(
+            "PRAGMA wal_autocheckpoint = 0;
+             ALTER TABLE streams DROP COLUMN last_published_at;",
+        )
+        .expect("drop last_published_at in the WAL");
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::copy(sidecar(&older_wal, suffix), sidecar(&older_live, suffix))
+                .expect("copy the database and its WAL files");
+        }
+    }
+    rusqlite::Connection::open(&unstarted)
+        .expect("open unstarted.db")
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM streams WHERE name = 'agents';",
+        )
+        .expect("remove the default stream");
     rusqlite::Connection::open(&malformed)
         .expect("open malformed.db")
         .execute_batch("ALTER TABLE events DROP COLUMN recipient_label")
@@ -720,6 +753,71 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
             db.display()
         );
     }
+    // Serving refuses an older or malformed queue just as retiring does:
+    // it exits before it listens, and leaves the database untouched.
+    for db in [&older, &older_live, &malformed, &malformed_wal, &partial] {
+        let before = database_files(db);
+        for retire in [true, false] {
+            let refused = if retire {
+                server.run_admin(&[
+                    "--retire-channel",
+                    "trial-a",
+                    "--db",
+                    db.to_str().expect("utf-8 path"),
+                ])
+            } else {
+                serve_until_exit(db)
+            };
+            assert_eq!(
+                refused.status.code(),
+                Some(1),
+                "{}: {}",
+                db.display(),
+                String::from_utf8_lossy(&refused.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(stderr.contains("holds no Minymaton queue"), "{stderr}");
+            assert!(
+                database_files(db) == before,
+                "refusing {} changed it or its WAL files",
+                db.display()
+            );
+        }
+    }
+    // A whole queue still waiting for its default stream is not retired
+    // from, but its enrollment finishes, and then it retires.
+    let unstarted_bytes = database_files(&unstarted);
+    let refused = server.run_admin(&[
+        "--retire-channel",
+        "trial-a",
+        "--db",
+        unstarted.to_str().expect("utf-8 path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(database_files(&unstarted) == unstarted_bytes);
+    let finished = server.run_admin(&[
+        "--activate-enrollment",
+        server.token_file().to_str().expect("utf8 token file"),
+        "--db",
+        unstarted.to_str().expect("utf-8 path"),
+    ]);
+    assert!(
+        finished.status.success(),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    let retired = server.run_admin(&[
+        "--retire-channel",
+        "trial-a",
+        "--db",
+        unstarted.to_str().expect("utf-8 path"),
+    ]);
+    assert_eq!(
+        retired.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&retired.stderr)
+    );
     // The whole queue read through its WAL still retires, then reports absence.
     for expected in [0, i32::from(minymaton_server::EXIT_CHANNEL_NOT_FOUND)] {
         let retired = server.run_admin(&[
@@ -926,4 +1024,29 @@ fn database_files(db: &std::path::Path) -> Vec<Option<Vec<u8>>> {
         .into_iter()
         .map(|suffix| std::fs::read(sidecar(db, suffix)).ok())
         .collect()
+}
+
+/// Serves the queue at `db` and returns once the server exits without having
+/// listened, failing the test as soon as it announces that it is serving.
+fn serve_until_exit(db: &std::path::Path) -> std::process::Output {
+    use std::io::BufRead;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_minymaton-server"))
+        .args(["--listen", "127.0.0.1:0", "--db"])
+        .arg(db)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start minymaton-server");
+    let mut first = String::new();
+    std::io::BufReader::new(child.stdout.take().expect("server stdout"))
+        .read_line(&mut first)
+        .expect("read server stdout");
+    if first.starts_with("listening ") {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("minymaton-server served {}: {first}", db.display());
+    }
+    let mut output = child.wait_with_output().expect("minymaton-server output");
+    output.stdout = first.into_bytes();
+    output
 }
