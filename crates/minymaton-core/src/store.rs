@@ -568,16 +568,16 @@ impl Store {
         Self::open_with_limits(path, Limits::default())
     }
 
+    /// Opens the queue database at `path`, creating and laying out a new one
+    /// when `path` is missing or holds an empty database. An existing
+    /// database must already be laid out exactly as [`SCHEMA`]: one laid out
+    /// otherwise, partly or in an older form, is refused before anything
+    /// locks, lays out, prepares or checkpoints it, as
+    /// [`Self::open_existing_with_limits`] refuses it. A correctly laid out
+    /// queue still missing its default stream opens, so that enrollment can
+    /// finish it.
     pub fn open_with_limits(path: &Path, limits: Limits) -> Result<Self, String> {
-        let lock = lock_queue(path)?;
-        let conn = Connection::open(path)
-            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-        configure(&conn).map_err(|error| format!("cannot prepare {}: {error}", path.display()))?;
-        Ok(Self {
-            conn,
-            limits,
-            _lock: Some(lock),
-        })
+        Self::open_checked(path, limits, false)
     }
 
     /// Opens the queue database at `path` only if it already holds the whole
@@ -587,25 +587,39 @@ impl Store {
     /// [`open_untouched`], and the store's own connection opens without create
     /// and only once the check has passed.
     pub fn open_existing_with_limits(path: &Path, limits: Limits) -> Result<Self, String> {
-        let initialized = |conn: &Connection| {
-            queue_initialized(conn)
-                .map_err(|error| format!("cannot read {}: {error}", path.display()))
+        Self::open_checked(path, limits, true)
+    }
+
+    fn open_checked(path: &Path, limits: Limits, existing: bool) -> Result<Self, String> {
+        let layout = |conn: &Connection| {
+            queue_layout(conn).map_err(|error| format!("cannot read {}: {error}", path.display()))
+        };
+        let admitted = |layout: Layout| match layout {
+            Layout::Queue { default_stream } => default_stream || !existing,
+            Layout::Empty => !existing,
+            Layout::Other => false,
         };
         let refused = || format!("{} holds no Minymaton queue", path.display());
-        // A write-ahead log without its shared-memory index cannot be read
-        // without rebuilding the index, and a writable connection would fold
-        // the log into the database when it closes.
-        if sidecar_exists(path, "-wal") && !sidecar_exists(path, "-shm") {
-            return Err(format!(
-                "{} has a write-ahead log without its -shm index",
-                path.display()
-            ));
-        }
-        if !initialized(&open_untouched(path)?)? {
-            return Err(refused());
+        let fresh = !existing && !path.exists();
+        if !fresh {
+            // A write-ahead log without its shared-memory index cannot be
+            // read without rebuilding the index, and a writable connection
+            // would fold the log into the database when it closes.
+            if sidecar_exists(path, "-wal") && !sidecar_exists(path, "-shm") {
+                return Err(format!(
+                    "{} has a write-ahead log without its -shm index",
+                    path.display()
+                ));
+            }
+            if !admitted(layout(&open_untouched(path)?)?) {
+                return Err(refused());
+            }
         }
         let lock = lock_queue(path)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if !existing {
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
         let conn = Connection::open_with_flags(path, flags)
             .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
         let checkpoint_on_close = |checkpoint: bool| {
@@ -615,12 +629,16 @@ impl Store {
         // Under the lock, the connection the store keeps must see the same
         // queue; until it does, closing it must not checkpoint the log.
         checkpoint_on_close(false)?;
-        if !initialized(&conn)? {
+        if !admitted(layout(&conn)?) {
             return Err(refused());
         }
         checkpoint_on_close(true)?;
         configure_connection(&conn)
             .map_err(|error| format!("cannot prepare {}: {error}", path.display()))?;
+        if !existing {
+            conn.execute_batch(SCHEMA)
+                .map_err(|error| format!("cannot prepare {}: {error}", path.display()))?;
+        }
         Ok(Self {
             conn,
             limits,
@@ -2184,9 +2202,25 @@ fn file_uri(path: &Path) -> Result<String, String> {
     Ok(uri)
 }
 
-/// Whether `conn` holds the queue as [`SCHEMA`] lays it out, every table with
-/// the same columns, keys, indexes and foreign keys, and the default stream.
-fn queue_initialized(conn: &Connection) -> rusqlite::Result<bool> {
+/// What a database holds, as far as opening it as a queue is concerned.
+#[derive(Clone, Copy)]
+enum Layout {
+    /// No schema objects at all: a new database, ready to be laid out.
+    Empty,
+    /// Every table [`SCHEMA`] defines, with the same columns, keys, indexes
+    /// and foreign keys, and whether the default stream exists yet.
+    Queue { default_stream: bool },
+    /// Anything else: a partial, older or foreign layout.
+    Other,
+}
+
+/// The [`Layout`] of `conn`, read without writing to it.
+fn queue_layout(conn: &Connection) -> rusqlite::Result<Layout> {
+    let objects: i64 =
+        conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))?;
+    if objects == 0 {
+        return Ok(Layout::Empty);
+    }
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
     let tables = expected
@@ -2198,14 +2232,15 @@ fn queue_initialized(conn: &Connection) -> rusqlite::Result<bool> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for table in tables {
         if table_shape(conn, &table)? != table_shape(&expected, &table)? {
-            return Ok(false);
+            return Ok(Layout::Other);
         }
     }
-    conn.query_row(
+    let default_stream = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM streams WHERE name = ?1)",
         [DEFAULT_STREAM],
         |row| row.get(0),
-    )
+    )?;
+    Ok(Layout::Queue { default_stream })
 }
 
 /// The layout of `table` in `conn`: its kind, columns, indexes with their
@@ -2274,37 +2309,6 @@ fn configure_connection(conn: &Connection) -> Result<(), String> {
     }
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn configure(conn: &Connection) -> Result<(), String> {
-    configure_connection(conn)?;
-    conn.execute_batch(SCHEMA)
-        .map_err(|error| error.to_string())?;
-    let has_last_published_at = conn
-        .prepare("PRAGMA table_info(streams)")
-        .map_err(|error| error.to_string())?
-        .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|error| error.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())?
-        .iter()
-        .any(|column| column == "last_published_at");
-    if !has_last_published_at {
-        conn.execute_batch("ALTER TABLE streams ADD COLUMN last_published_at TEXT")
-            .map_err(|error| error.to_string())?;
-    }
-    conn.execute(
-        "UPDATE streams
-         SET last_published_at = (
-             SELECT published_at FROM events
-             WHERE events.stream_id = streams.id
-               AND events.sequence = streams.last_sequence
-         )
-         WHERE last_published_at IS NULL AND last_sequence > 0",
-        [],
-    )
-    .map_err(|error| error.to_string())?;
     Ok(())
 }
 
