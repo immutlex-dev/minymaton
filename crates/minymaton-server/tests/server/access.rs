@@ -668,8 +668,39 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
     let older_wal = well_formed.with_file_name("older-wal.db");
     let unstarted = well_formed.with_file_name("unstarted.db");
     let extended = well_formed.with_file_name("extended.db");
-    for copy in [&older, &older_wal, &unstarted, &extended] {
+    let missing_table = well_formed.with_file_name("missing-table.db");
+    let extra_column = well_formed.with_file_name("extra-column.db");
+    let changed_index = well_formed.with_file_name("changed-index.db");
+    let wrong_version = well_formed.with_file_name("wrong-version.db");
+    for copy in [
+        &older,
+        &older_wal,
+        &unstarted,
+        &extended,
+        &missing_table,
+        &extra_column,
+        &changed_index,
+        &wrong_version,
+    ] {
         std::fs::copy(&well_formed, copy).expect("copy the queue");
+    }
+    // A whole queue but for one table, one column, one index's predicate,
+    // or its schema version.
+    for (db, change) in [
+        (&missing_table, "DROP TABLE agent_subscriptions"),
+        (&extra_column, "ALTER TABLE events ADD COLUMN extra TEXT"),
+        (
+            &changed_index,
+            "DROP INDEX batches_one_pending;
+             CREATE UNIQUE INDEX batches_one_pending
+                 ON batches (subscription_id) WHERE acked_at IS NOT NULL;",
+        ),
+        (&wrong_version, "PRAGMA user_version = 7"),
+    ] {
+        rusqlite::Connection::open(db)
+            .expect("open the copy")
+            .execute_batch(change)
+            .expect("change the copy's schema");
     }
     rusqlite::Connection::open(&older)
         .expect("open older.db")
@@ -717,7 +748,7 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
         };
         conn.execute_batch(
             "PRAGMA wal_autocheckpoint = 0;
-             PRAGMA user_version = 7;",
+             PRAGMA application_id = 7;",
         )
         .expect("write a page to the WAL");
         copy_with_wal(&whole_wal, &["", "-wal", "-shm"]);
@@ -765,6 +796,10 @@ async fn per_channel_budgets_and_retire_channel_reclaim_bound_channel_resources(
         &older,
         &older_live,
         &extended,
+        &missing_table,
+        &extra_column,
+        &changed_index,
+        &wrong_version,
         &malformed,
         &malformed_wal,
         &partial,
@@ -1042,8 +1077,93 @@ fn database_files(db: &std::path::Path) -> Vec<Option<Vec<u8>>> {
 /// Serves the queue at `db` and returns once the server exits without having
 /// listened, failing the test as soon as it announces that it is serving.
 fn serve_until_exit(db: &std::path::Path) -> std::process::Output {
+    match serve(db, None) {
+        Served::Exited(output) => output,
+        Served::Listening(mut child, first) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("minymaton-server served {}: {first}", db.display());
+        }
+    }
+}
+
+/// A server killed inside the layout of a new queue leaves none of its schema
+/// committed, and the next start lays out the whole queue and serves it.
+#[test]
+fn a_server_killed_inside_the_layout_leaves_no_half_laid_out_queue() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("queue.db");
+    // The kernel kills the server with SIGXFSZ as soon as it writes any file
+    // past 40 KiB: room for the 32 KiB -shm index, but not for the layout's
+    // pages in the write-ahead log.
+    let killed = match serve(&db, Some(40 * 1024)) {
+        Served::Exited(output) => output,
+        Served::Listening(mut child, first) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the layout fit under the file size limit: {first}");
+        }
+    };
+    assert_eq!(
+        killed.status.signal(),
+        Some(libc::SIGXFSZ),
+        "{}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    assert_eq!(
+        committed_objects(&db),
+        0,
+        "the killed layout left part of the schema committed"
+    );
+    match serve(&db, None) {
+        Served::Listening(mut child, _) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Served::Exited(output) => panic!(
+            "the restarted server refused the queue: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
+    let fresh = dir.path().join("fresh.db");
+    match serve(&fresh, None) {
+        Served::Listening(mut child, _) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Served::Exited(output) => panic!(
+            "a new queue did not serve: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    }
+    assert_eq!(committed_objects(&db), committed_objects(&fresh));
+}
+
+enum Served {
+    /// The server announced that it serves, with that first line.
+    Listening(std::process::Child, String),
+    /// The server exited, or was killed, before it listened.
+    Exited(std::process::Output),
+}
+
+/// Starts serving the queue at `db`, under `prlimit --fsize` when a file size
+/// limit is given, and returns once the server listens or exits.
+fn serve(db: &std::path::Path, file_size_limit: Option<u64>) -> Served {
     use std::io::BufRead;
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_minymaton-server"))
+    let server = env!("CARGO_BIN_EXE_minymaton-server");
+    let mut command = match file_size_limit {
+        Some(limit) => {
+            let mut command = std::process::Command::new("prlimit");
+            command
+                .arg(format!("--fsize={limit}"))
+                .arg("--")
+                .arg(server);
+            command
+        }
+        None => std::process::Command::new(server),
+    };
+    let mut child = command
         .args(["--listen", "127.0.0.1:0", "--db"])
         .arg(db)
         .stdout(std::process::Stdio::piped())
@@ -1055,11 +1175,18 @@ fn serve_until_exit(db: &std::path::Path) -> std::process::Output {
         .read_line(&mut first)
         .expect("read server stdout");
     if first.starts_with("listening ") {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("minymaton-server served {}: {first}", db.display());
+        return Served::Listening(child, first);
     }
     let mut output = child.wait_with_output().expect("minymaton-server output");
     output.stdout = first.into_bytes();
-    output
+    Served::Exited(output)
+}
+
+/// The schema objects committed to the queue at `db`, read through a
+/// read-only connection that neither recovers nor checkpoints anything.
+fn committed_objects(db: &std::path::Path) -> i64 {
+    rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open the queue read-only")
+        .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+        .expect("count the committed schema objects")
 }
