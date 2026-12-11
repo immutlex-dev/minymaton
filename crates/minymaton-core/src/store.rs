@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use rmcp::model::{ReadResourceResult, RequestId};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+    config::DbConfig, params,
 };
 use serde_json::{Value, json};
 
@@ -580,20 +581,44 @@ impl Store {
     }
 
     /// Opens the queue database at `path` only if it already holds the whole
-    /// queue schema and the default stream. The check runs on the one writable
-    /// connection the store then keeps, opened without create, so a missing,
-    /// empty or partially initialized database is refused unchanged: nothing
-    /// creates the file, its lock, or any schema.
+    /// queue, laid out as [`SCHEMA`], and the default stream. A missing, empty,
+    /// partial or malformed database is refused before anything creates,
+    /// locks, prepares or checkpoints it: the check reads it through
+    /// [`open_untouched`], and the store's own connection opens without create
+    /// and only once the check has passed.
     pub fn open_existing_with_limits(path: &Path, limits: Limits) -> Result<Self, String> {
+        let initialized = |conn: &Connection| {
+            queue_initialized(conn)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))
+        };
+        let refused = || format!("{} holds no Minymaton queue", path.display());
+        // A write-ahead log without its shared-memory index cannot be read
+        // without rebuilding the index, and a writable connection would fold
+        // the log into the database when it closes.
+        if sidecar_exists(path, "-wal") && !sidecar_exists(path, "-shm") {
+            return Err(format!(
+                "{} has a write-ahead log without its -shm index",
+                path.display()
+            ));
+        }
+        if !initialized(&open_untouched(path)?)? {
+            return Err(refused());
+        }
+        let lock = lock_queue(path)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)
             .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-        let initialized = queue_initialized(&conn)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        if !initialized {
-            return Err(format!("{} holds no Minymaton queue", path.display()));
+        let checkpoint_on_close = |checkpoint: bool| {
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, !checkpoint)
+                .map_err(|error| format!("cannot prepare {}: {error}", path.display()))
+        };
+        // Under the lock, the connection the store keeps must see the same
+        // queue; until it does, closing it must not checkpoint the log.
+        checkpoint_on_close(false)?;
+        if !initialized(&conn)? {
+            return Err(refused());
         }
-        let lock = lock_queue(path)?;
+        checkpoint_on_close(true)?;
         configure_connection(&conn)
             .map_err(|error| format!("cannot prepare {}: {error}", path.display()))?;
         Ok(Self {
@@ -2113,26 +2138,68 @@ fn lock_queue(path: &Path) -> Result<std::fs::File, String> {
     Ok(lock)
 }
 
-/// Whether `conn` holds every table and index of [`SCHEMA`], the
-/// `last_published_at` column, and the default stream.
-fn queue_initialized(conn: &Connection) -> rusqlite::Result<bool> {
-    for name in schema_objects() {
-        let present: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = ?1)",
-            [name],
-            |row| row.get(0),
-        )?;
-        if !present {
-            return Ok(false);
+/// Opens `path` read-only so that reading it changes no byte of the database
+/// or its `-wal` and `-shm` files. With both WAL files present it reads them
+/// without writing the shared memory; otherwise it reads the main file alone
+/// as immutable, which creates no file. Callers refuse a WAL file left
+/// without its shared memory before calling this.
+fn open_untouched(path: &Path) -> Result<Connection, String> {
+    let mode = if sidecar_exists(path, "-wal") && sidecar_exists(path, "-shm") {
+        "mode=ro&readonly_shm=1"
+    } else {
+        "mode=ro&immutable=1"
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    Connection::open_with_flags(format!("{}?{mode}", file_uri(path)?), flags)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))
+}
+
+/// Whether the file SQLite names `path` followed by `suffix` exists.
+fn sidecar_exists(path: &Path, suffix: &str) -> bool {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    std::path::PathBuf::from(name).exists()
+}
+
+/// `path` as an SQLite `file:` URI.
+fn file_uri(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("{} is not a UTF-8 path", path.display()))?;
+    let mut uri = String::from("file:");
+    if cfg!(windows) && text.as_bytes().get(1) == Some(&b':') {
+        uri.push('/');
+    }
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                uri.push(char::from(byte));
+            }
+            b'\\' if cfg!(windows) => uri.push('/'),
+            _ => uri.push_str(&format!("%{byte:02X}")),
         }
     }
-    let has_last_published_at: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('streams') WHERE name = 'last_published_at')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_last_published_at {
-        return Ok(false);
+    Ok(uri)
+}
+
+/// Whether `conn` holds the queue as [`SCHEMA`] lays it out, every table with
+/// the same columns, keys, indexes and foreign keys, and the default stream.
+fn queue_initialized(conn: &Connection) -> rusqlite::Result<bool> {
+    let expected = Connection::open_in_memory()?;
+    expected.execute_batch(SCHEMA)?;
+    let tables = expected
+        .prepare(
+            "SELECT name FROM sqlite_master \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for table in tables {
+        if table_shape(conn, &table)? != table_shape(&expected, &table)? {
+            return Ok(false);
+        }
     }
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM streams WHERE name = ?1)",
@@ -2141,17 +2208,49 @@ fn queue_initialized(conn: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-/// The tables and indexes [`SCHEMA`] creates.
-fn schema_objects() -> impl Iterator<Item = &'static str> {
-    SCHEMA.split(';').filter_map(|statement| {
-        let rest = statement.trim_start().strip_prefix("CREATE ")?;
-        let rest = rest.strip_prefix("UNIQUE ").unwrap_or(rest);
-        let rest = rest
-            .strip_prefix("TABLE IF NOT EXISTS ")
-            .or_else(|| rest.strip_prefix("INDEX IF NOT EXISTS "))?;
-        rest.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .next()
-    })
+/// The layout of `table` in `conn`: its kind, columns, indexes with their
+/// columns, and foreign keys. Empty when `conn` has no such table.
+fn table_shape(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let mut shape = Vec::new();
+    for query in [
+        "SELECT type, ncol, wr, strict FROM pragma_table_list(?1) WHERE schema = 'main'",
+        "SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid",
+        "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete, \"match\" \
+         FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+    ] {
+        shape.extend(shape_rows(conn, query, table)?);
+    }
+    shape.extend(shape_rows(
+        conn,
+        "SELECT name, \"unique\", origin, partial FROM pragma_index_list(?1) ORDER BY name",
+        table,
+    )?);
+    let indexes = conn
+        .prepare("SELECT name FROM pragma_index_list(?1) ORDER BY name")?
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for index in indexes {
+        shape.extend(shape_rows(
+            conn,
+            "SELECT seqno, cid, name FROM pragma_index_info(?1) ORDER BY seqno",
+            &index,
+        )?);
+    }
+    Ok(shape)
+}
+
+/// Every row `query`, given `argument`, returns, each as one string.
+fn shape_rows(conn: &Connection, query: &str, argument: &str) -> rusqlite::Result<Vec<String>> {
+    let mut statement = conn.prepare(query)?;
+    let width = statement.column_count();
+    statement
+        .query_map([argument], |row| {
+            (0..width)
+                .map(|column| row.get_ref(column).map(|value| format!("{value:?}")))
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map(|values| values.join("|"))
+        })?
+        .collect()
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), String> {
