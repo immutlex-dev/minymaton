@@ -2981,6 +2981,7 @@ async fn cli_and_python_waiters_reconnect_across_mid_sse_keepalive_stream_cuts()
             tokio::sync::mpsc::unbounded_channel::<(usize, tokio::sync::oneshot::Sender<()>)>();
 
         let proxy_addr_up = upstream_addr.clone();
+        let mut released = activity.clone();
         let proxy_task = tokio::spawn(async move {
             for attempt in 1..=4usize {
                 let (downstream, _) = proxy_listener.accept().await.unwrap();
@@ -3011,6 +3012,9 @@ async fn cli_and_python_waiters_reconnect_across_mid_sse_keepalive_stream_cuts()
                 down_reader.read_exact(&mut req_body).await.unwrap();
                 let mut downstream = down_reader.into_inner();
 
+                // Forward a reconnect only once the server has released the
+                // cut attempt's wait, so the next parked wait is this one's.
+                released.wait_for(|count| *count == 0).await.unwrap();
                 let mut up_stream = tokio::net::TcpStream::connect(&proxy_addr_up)
                     .await
                     .unwrap();
