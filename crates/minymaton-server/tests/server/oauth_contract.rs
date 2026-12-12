@@ -43,6 +43,7 @@ struct Fixture {
     witness_token: String,
     github: Arc<GitHub>,
     http: reqwest::Client,
+    upstream: Arc<Mutex<String>>,
     proxy_task: JoinHandle<()>,
     github_task: JoinHandle<()>,
 }
@@ -138,7 +139,8 @@ async fn github_user(
     Json(json!({"id": subject, "login": "fixture-user"})).into_response()
 }
 
-async fn proxy(State(upstream): State<String>, request: Request) -> Response {
+async fn proxy(State(upstream): State<Arc<Mutex<String>>>, request: Request) -> Response {
+    let upstream = upstream.lock().expect("proxy upstream").clone();
     let (parts, body) = request.into_parts();
     let path = parts.uri.path_and_query().expect("request path").as_str();
     let path = path.strip_prefix("/minymaton").unwrap_or(path);
@@ -232,13 +234,16 @@ impl Fixture {
             &["--oauth-config", config.to_str().expect("config path")],
         )
         .await;
-        let routes = Router::new().fallback(proxy).with_state(
+        let upstream = Arc::new(Mutex::new(
             server
                 .url()
                 .strip_suffix("/mcp")
                 .expect("upstream base")
                 .to_owned(),
-        );
+        ));
+        let routes = Router::new()
+            .fallback(proxy)
+            .with_state(Arc::clone(&upstream));
         let proxy_task = tokio::spawn(async move {
             axum::serve(listener, routes).await.expect("resource proxy");
         });
@@ -251,6 +256,7 @@ impl Fixture {
             bob_token,
             witness_token,
             github,
+            upstream,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -468,21 +474,8 @@ impl Fixture {
 
     async fn restart(&mut self) {
         self.server.restart().await;
-        self.proxy_task.abort();
-        (&mut self.proxy_task)
-            .await
-            .expect_err("old proxy cancelled");
-        let listener = TcpListener::bind(self.issuer.strip_prefix("http://").unwrap())
-            .await
-            .expect("rebind proxy");
-        let routes = Router::new()
-            .fallback(proxy)
-            .with_state(self.server.url().strip_suffix("/mcp").unwrap().to_owned());
-        self.proxy_task = tokio::spawn(async move {
-            axum::serve(listener, routes)
-                .await
-                .expect("restarted resource proxy");
-        });
+        *self.upstream.lock().expect("proxy upstream") =
+            self.server.url().strip_suffix("/mcp").unwrap().to_owned();
     }
 }
 
@@ -771,14 +764,14 @@ async fn oauth_refresh_rotation_rejects_replay() {
             .as_str()
             .is_some_and(|token| token != old_refresh)
     );
-    rejected(fixture.refresh(&client, old_refresh).await, "invalid_grant").await;
-    let client = fixture
+    let access = fixture
         .client(rotated["access_token"].as_str().unwrap())
         .await;
     assert_eq!(
-        client.call("stream", json!({"action": "list"})).await.ok()["streams"],
+        access.call("stream", json!({"action": "list"})).await.ok()["streams"],
         json!(["agents"])
     );
+    rejected(fixture.refresh(&client, old_refresh).await, "invalid_grant").await;
 }
 
 async fn one_winner(first: reqwest::Response, second: reqwest::Response) {
@@ -1094,7 +1087,16 @@ async fn oauth_token_for_another_resource_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oauth_host_header_cannot_change_discovery_issuer_or_resource() {
-    let fixture = Fixture::start().await;
+    let mut fixture = Fixture::start().await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("host", "evil.example".parse().unwrap());
+    headers.insert("x-forwarded-host", "evil.example".parse().unwrap());
+    headers.insert("x-forwarded-proto", "https".parse().unwrap());
+    fixture.http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()
+        .unwrap();
     for (path, key, expected) in [
         (
             "/.well-known/oauth-protected-resource",
@@ -1119,6 +1121,12 @@ async fn oauth_host_header_cannot_change_discovery_issuer_or_resource() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(json_body(response).await[key], expected);
     }
+    let (_, grant) = fixture.grant().await;
+    let access = fixture.client(grant["access_token"].as_str().unwrap()).await;
+    assert_eq!(
+        access.call("stream", json!({"action": "list"})).await.ok()["streams"],
+        json!(["agents"])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
