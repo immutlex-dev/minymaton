@@ -369,10 +369,14 @@ struct RegisteredClient {
 
 pub(crate) struct OAuthService {
     file: PathBuf,
-    config: RwLock<Arc<OAuthConfig>>,
-    generation: RwLock<CancellationToken>,
+    runtime: RwLock<OAuthRuntime>,
     store: Arc<dyn GrantStore>,
     http: Client,
+}
+
+struct OAuthRuntime {
+    config: Arc<OAuthConfig>,
+    cancellation: CancellationToken,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -412,8 +416,10 @@ impl OAuthService {
             .map_err(|error| format!("cannot prepare OAuth HTTP client: {error}"))?;
         Ok(Arc::new(Self {
             file: file.to_owned(),
-            config: RwLock::new(config),
-            generation: RwLock::new(CancellationToken::new()),
+            runtime: RwLock::new(OAuthRuntime {
+                config,
+                cancellation: CancellationToken::new(),
+            }),
             store,
             http,
         }))
@@ -525,26 +531,25 @@ impl OAuthService {
     }
 
     pub(crate) fn install_reload(&self, config: Arc<OAuthConfig>) {
-        *self.config.write().unwrap_or_else(PoisonError::into_inner) = config;
-        self.generation
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cancel();
-        *self
-            .generation
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = CancellationToken::new();
+        let mut runtime = self.runtime.write().unwrap_or_else(PoisonError::into_inner);
+        runtime.cancellation.cancel();
+        runtime.config = config;
+        runtime.cancellation = CancellationToken::new();
     }
 
     fn snapshot(&self) -> Arc<OAuthConfig> {
-        Arc::clone(&self.config.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(
+            &self
+                .runtime
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .config,
+        )
     }
 
-    pub(crate) fn cancellation(&self) -> CancellationToken {
-        self.generation
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    fn auth_snapshot(&self) -> (Arc<OAuthConfig>, CancellationToken) {
+        let runtime = self.runtime.read().unwrap_or_else(PoisonError::into_inner);
+        (Arc::clone(&runtime.config), runtime.cancellation.clone())
     }
 
     pub(crate) fn resource_metadata_url(&self) -> String {
@@ -558,7 +563,7 @@ impl OAuthService {
         &self,
         token: &str,
         bearer: &BearerAuthenticator,
-    ) -> Result<Option<Access>, String> {
+    ) -> Result<Option<(Access, CancellationToken)>, String> {
         let value = self
             .store
             .get_live("access", &digest_key(token), now_seconds())
@@ -568,14 +573,16 @@ impl OAuthService {
         };
         let payload: TokenPayload = serde_json::from_str(&value)
             .map_err(|error| format!("stored OAuth access token is malformed: {error}"))?;
-        let config = self.snapshot();
+        let (config, cancellation) = self.auth_snapshot();
         if payload.resource != config.resource
             || config.bindings.get(&payload.subject).map(String::as_str)
                 != Some(payload.caller.as_str())
         {
             return Ok(None);
         }
-        Ok(bearer.access_for_caller(&payload.caller))
+        Ok(bearer
+            .access_for_caller(&payload.caller)
+            .map(|access| (access, cancellation)))
     }
 
     fn client(&self, client_id: &str) -> Result<RegisteredClient, String> {

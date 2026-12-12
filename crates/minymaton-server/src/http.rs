@@ -197,8 +197,7 @@ impl AuthController {
         {
             after_authentication();
         }
-        Ok(authenticated
-            .map(|access| (access, Some(oauth.cancellation()))))
+        Ok(authenticated.map(|(access, cancellation)| (access, Some(cancellation))))
     }
 
     pub(crate) fn bearer_challenge(&self) -> String {
