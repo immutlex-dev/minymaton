@@ -19,10 +19,10 @@ struct QueueFixture {
 
 impl QueueFixture {
     async fn from_previous_release() -> Self {
-        let baseline = PathBuf::from(
-            std::env::var_os("MINYMATON_BASELINE_SERVER")
-                .expect("MINYMATON_BASELINE_SERVER must name the separately built previous release"),
-        );
+        let baseline =
+            PathBuf::from(std::env::var_os("MINYMATON_BASELINE_SERVER").expect(
+                "MINYMATON_BASELINE_SERVER must name the separately built previous release",
+            ));
         assert!(baseline.is_file(), "the previous release binary is missing");
         let dir = Arc::new(
             tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("compatibility directory"),
@@ -30,7 +30,10 @@ impl QueueFixture {
         let credential = || {
             let mut bytes = [0u8; 32];
             getrandom::fill(&mut bytes).expect("ephemeral compatibility credential");
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            bytes
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
         };
         let token = credential();
         std::fs::write(dir.path().join("tokens.conf"), format!("owner\t{token}\n")).unwrap();
@@ -80,12 +83,22 @@ impl QueueFixture {
     async fn start(&self, binary: &Path, oauth: bool) -> Server {
         let mut options = vec![
             "--bearer-token-file".to_owned(),
-            self.dir.path().join("tokens.conf").to_str().unwrap().to_owned(),
+            self.dir
+                .path()
+                .join("tokens.conf")
+                .to_str()
+                .unwrap()
+                .to_owned(),
         ];
         if oauth {
             options.extend([
                 "--oauth-config".to_owned(),
-                self.dir.path().join("oauth.toml").to_str().unwrap().to_owned(),
+                self.dir
+                    .path()
+                    .join("oauth.toml")
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
             ]);
         }
         Server::start_binary_in(binary, Arc::clone(&self.dir), options).await
@@ -121,7 +134,11 @@ impl QueueFixture {
         drop(client);
         server.stop();
         self.checkpoint();
-        assert_eq!(self.queue_digest(), self.digest, "the existing queue bytes changed");
+        assert_eq!(
+            self.queue_digest(),
+            self.digest,
+            "the existing queue bytes changed"
+        );
     }
 }
 

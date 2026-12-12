@@ -258,11 +258,7 @@ impl Server {
         .await
     }
 
-    pub async fn start_binary_in(
-        binary: &Path,
-        dir: Arc<TempDir>,
-        options: Vec<String>,
-    ) -> Self {
+    pub async fn start_binary_in(binary: &Path, dir: Arc<TempDir>, options: Vec<String>) -> Self {
         Self::spawn_command(dir, options, Command::new(binary)).await
     }
 

@@ -53,6 +53,7 @@ struct GitHub {
     secret: String,
     codes: Mutex<HashMap<String, u64>>,
     tokens: Mutex<HashMap<String, u64>>,
+    user_response: Mutex<Option<Value>>,
     authenticated_user_requests: AtomicU64,
 }
 
@@ -136,7 +137,13 @@ async fn github_user(
     github
         .authenticated_user_requests
         .fetch_add(1, Ordering::SeqCst);
-    Json(json!({"id": subject, "login": "fixture-user"})).into_response()
+    let body = github
+        .user_response
+        .lock()
+        .expect("GitHub response override")
+        .clone()
+        .unwrap_or_else(|| json!({"id": subject, "login": "fixture-user"}));
+    Json(body).into_response()
 }
 
 async fn proxy(State(upstream): State<Arc<Mutex<String>>>, request: Request) -> Response {
@@ -156,6 +163,7 @@ async fn proxy(State(upstream): State<Arc<Mutex<String>>>, request: Request) -> 
         .body(body)
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .expect("forward to real server");
     let status = response.status();
     let headers = response.headers().clone();
@@ -184,6 +192,7 @@ impl Fixture {
             secret: random_token(),
             codes: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
+            user_response: Mutex::new(None),
             authenticated_user_requests: AtomicU64::new(0),
         });
         let routes = Router::new()
@@ -335,7 +344,7 @@ impl Fixture {
             .expect("authorization request")
     }
 
-    async fn code(&self, client: &str) -> String {
+    async fn callback(&self, client: &str) -> reqwest::Response {
         let response = self.authorize(client, &[]).await;
         assert!(
             response.status().is_redirection(),
@@ -347,7 +356,13 @@ impl Fixture {
             .expect("GitHub redirect")
             .to_str()
             .unwrap();
-        let github = self.http.get(location).send().await.expect("GitHub login");
+        let github = self
+            .http
+            .get(location)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .expect("GitHub login");
         assert!(github.status().is_redirection());
         let location = github
             .headers()
@@ -355,12 +370,16 @@ impl Fixture {
             .expect("callback redirect")
             .to_str()
             .unwrap();
-        let callback = self
-            .http
+        self.http
             .get(location)
             .send()
             .await
-            .expect("OAuth callback");
+            .map_err(reqwest::Error::without_url)
+            .expect("OAuth callback")
+    }
+
+    async fn code(&self, client: &str) -> String {
+        let callback = self.callback(client).await;
         assert!(
             callback.status().is_redirection(),
             "callback must return to the registered client"
@@ -452,6 +471,20 @@ impl Fixture {
                 .as_str()
                 .is_some_and(|token| !token.is_empty())
         );
+        let log = serde_json::to_string(&self.server.requests()).expect("request log");
+        for credential in [
+            code,
+            body["access_token"].as_str().unwrap(),
+            body["refresh_token"].as_str().unwrap(),
+            self.github.secret.as_str(),
+            self.alice_token.as_str(),
+            self.bob_token.as_str(),
+        ] {
+            assert!(
+                !log.contains(credential),
+                "an OAuth credential reached the MCP request log"
+            );
+        }
         body
     }
 
@@ -945,6 +978,30 @@ async fn oauth_unmapped_github_subject_cannot_get_tokens() {
         ])
         .await;
     rejected(response, "access_denied").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_invalid_github_subject_types_fail_login() {
+    for user in [
+        json!({"id": "12345"}),
+        json!({"id": 12345.0}),
+        json!({"id": -1}),
+        json!({}),
+    ] {
+        let fixture = Fixture::start().await;
+        *fixture.github.user_response.lock().unwrap() = Some(user);
+        let client = fixture.register().await;
+        let response = fixture.callback(&client).await;
+        if response.status().is_redirection() {
+            let location = response.headers().get(LOCATION).unwrap().to_str().unwrap();
+            let redirect = Url::parse(location).unwrap();
+            let query: HashMap<_, _> = redirect.query_pairs().into_owned().collect();
+            assert_eq!(query.get("error").map(String::as_str), Some("access_denied"));
+            assert!(!query.contains_key("code"), "malformed identity received an authorization code");
+        } else {
+            rejected(response, "access_denied").await;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
