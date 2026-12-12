@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -256,6 +256,14 @@ impl Server {
             Command::new(env!("CARGO_BIN_EXE_minymaton-server")),
         )
         .await
+    }
+
+    pub async fn start_binary_in(
+        binary: &Path,
+        dir: Arc<TempDir>,
+        options: Vec<String>,
+    ) -> Self {
+        Self::spawn_command(dir, options, Command::new(binary)).await
     }
 
     #[cfg(target_os = "linux")]
