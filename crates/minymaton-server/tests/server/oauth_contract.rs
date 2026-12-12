@@ -726,13 +726,17 @@ async fn oauth_invalid_configuration_fails_before_creating_a_queue() {
         text.replace("caller = \"alice\"", "caller = \"\""),
     ];
     for text in cases {
-        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        let config = dir.path().join("invalid.toml");
-        let queue = dir.path().join("queue.sqlite3");
-        std::fs::write(&config, text).unwrap();
-        refused_start(queue.clone(), config, fixture.server.token_file()).await;
-        assert!(!queue.exists(), "invalid configuration created a queue");
+        invalid_configuration(&text, fixture.server.token_file()).await;
     }
+}
+
+async fn invalid_configuration(text: &str, tokens: PathBuf) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let config = dir.path().join("invalid.toml");
+    let queue = dir.path().join("queue.sqlite3");
+    std::fs::write(&config, text).unwrap();
+    refused_start(queue.clone(), config, tokens).await;
+    assert!(!queue.exists(), "invalid configuration created a queue");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
