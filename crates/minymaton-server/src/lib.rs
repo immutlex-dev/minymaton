@@ -4,9 +4,9 @@
 mod auth;
 mod cli;
 mod http;
-mod oauth_store;
 #[doc(hidden)]
 pub mod mcp_http;
+mod oauth_store;
 mod request_log;
 mod tools;
 
@@ -149,8 +149,9 @@ async fn serve_options(
         .oauth_config
         .as_deref()
         .map(|path| {
-            let grant_path = OAuthService::grant_db_path(path)?
-                .ok_or_else(|| "--oauth-config needs grant_db when the queue uses --db".to_owned())?;
+            let grant_path = OAuthService::grant_db_path(path)?.ok_or_else(|| {
+                "--oauth-config needs grant_db when the queue uses --db".to_owned()
+            })?;
             let store: Arc<dyn GrantStore> =
                 Arc::new(SqliteGrantStore::open(&grant_path, Some(&options.db))?);
             OAuthService::load(path, bearer_auth.as_deref(), store)

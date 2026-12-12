@@ -556,9 +556,14 @@ async fn oauth_disabled_preserves_original_route_surface() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oauth_github_login_sends_required_user_agent() {
     let fixture = Fixture::start().await;
-    fixture.github.require_user_agent.store(true, Ordering::SeqCst);
+    fixture
+        .github
+        .require_user_agent
+        .store(true, Ordering::SeqCst);
     let (_, grant) = fixture.grant().await;
-    let access = fixture.client(grant["access_token"].as_str().unwrap()).await;
+    let access = fixture
+        .client(grant["access_token"].as_str().unwrap())
+        .await;
     assert_eq!(
         access.call("stream", json!({"action": "list"})).await.ok()["streams"],
         json!(["agents"])

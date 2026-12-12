@@ -15,9 +15,7 @@ use axum::Json;
 use axum::extract::{Form, Query, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
-use axum::http::header::{
-    ACCEPT, AUTHORIZATION, CACHE_CONTROL, LOCATION, PRAGMA, USER_AGENT,
-};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, LOCATION, PRAGMA, USER_AGENT};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use minymaton_core::api::DEFAULT_STREAM;
@@ -441,9 +439,13 @@ impl OAuthService {
             return Err("--oauth-config requires --bearer-token-file".to_owned());
         };
         let issuer_url = parse_url("issuer", &parsed.issuer)?;
-        if issuer_url.path() != "/" || issuer_url.query().is_some() || issuer_url.fragment().is_some()
+        if issuer_url.path() != "/"
+            || issuer_url.query().is_some()
+            || issuer_url.fragment().is_some()
         {
-            return Err("OAuth issuer must be an origin without a path, query or fragment".to_owned());
+            return Err(
+                "OAuth issuer must be an origin without a path, query or fragment".to_owned(),
+            );
         }
         let issuer = parsed.issuer.trim_end_matches('/').to_owned();
         if issuer.is_empty() || issuer_url.origin().ascii_serialization() != issuer {
@@ -460,10 +462,7 @@ impl OAuthService {
                 resolve_path(file, parsed.github.client_secret_file),
                 "github.client_secret_file",
             )?,
-            authorize_url: parse_url(
-                "github.authorize_url",
-                &parsed.github.authorize_url,
-            )?,
+            authorize_url: parse_url("github.authorize_url", &parsed.github.authorize_url)?,
             token_url: parse_url("github.token_url", &parsed.github.token_url)?,
             user_url: parse_url("github.user_url", &parsed.github.user_url)?,
         };
@@ -526,10 +525,7 @@ impl OAuthService {
     }
 
     pub(crate) fn install_reload(&self, config: Arc<OAuthConfig>) {
-        *self
-            .config
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = config;
+        *self.config.write().unwrap_or_else(PoisonError::into_inner) = config;
         self.generation
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -541,12 +537,7 @@ impl OAuthService {
     }
 
     fn snapshot(&self) -> Arc<OAuthConfig> {
-        Arc::clone(
-            &self
-                .config
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+        Arc::clone(&self.config.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub(crate) fn cancellation(&self) -> CancellationToken {
@@ -641,18 +632,13 @@ pub(crate) fn oauth_router(controller: Arc<AuthController>) -> axum::Router {
         .with_state(controller)
 }
 
-async fn protected_resource_metadata(
-    State(controller): State<Arc<AuthController>>,
-) -> Response {
+async fn protected_resource_metadata(State(controller): State<Arc<AuthController>>) -> Response {
     let Some(oauth) = controller.oauth() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let config = oauth.snapshot();
     (
-        [(
-            CACHE_CONTROL,
-            "public, max-age=300, must-revalidate",
-        )],
+        [(CACHE_CONTROL, "public, max-age=300, must-revalidate")],
         Json(json!({
             "resource": config.resource,
             "authorization_servers": [config.issuer],
@@ -662,9 +648,7 @@ async fn protected_resource_metadata(
         .into_response()
 }
 
-async fn authorization_server_metadata(
-    State(controller): State<Arc<AuthController>>,
-) -> Response {
+async fn authorization_server_metadata(State(controller): State<Arc<AuthController>>) -> Response {
     let Some(oauth) = controller.oauth() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -705,7 +689,9 @@ async fn register(
     }
     let redirect_uris = match validate_redirect_uris(request.redirect_uris) {
         Ok(uris) => uris,
-        Err(error) => return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", error),
+        Err(error) => {
+            return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", error);
+        }
     };
     let client_id = match random_token("mcp_", 24) {
         Ok(client_id) => client_id,
@@ -726,10 +712,14 @@ async fn register(
             );
         }
     };
-    if let Err(error) = tokio::task::block_in_place(|| {
-        oauth.store.put("client", &digest_key(&client_id), &encoded)
-    }) {
-        return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", storage_error(error));
+    if let Err(error) =
+        tokio::task::block_in_place(|| oauth.store.put("client", &digest_key(&client_id), &encoded))
+    {
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            storage_error(error),
+        );
     }
     (
         StatusCode::CREATED,
@@ -866,11 +856,9 @@ async fn callback(
         return StatusCode::NOT_FOUND.into_response();
     };
     let pending = match tokio::task::block_in_place(|| {
-        oauth.store.take_live(
-            "pending",
-            &digest_key(&query.state),
-            now_seconds(),
-        )
+        oauth
+            .store
+            .take_live("pending", &digest_key(&query.state), now_seconds())
     }) {
         Ok(Some(value)) => match serde_json::from_str::<PendingAuthorization>(&value) {
             Ok(pending) => pending,
@@ -994,7 +982,11 @@ async fn callback(
             );
         }
     };
-    let Some(subject) = user.get("id").and_then(Value::as_u64).map(|id| id.to_string()) else {
+    let Some(subject) = user
+        .get("id")
+        .and_then(Value::as_u64)
+        .map(|id| id.to_string())
+    else {
         return oauth_error(
             StatusCode::FORBIDDEN,
             "access_denied",
@@ -1158,9 +1150,10 @@ async fn exchange_code(
             "authorization code has no subject",
         );
     };
-    let (Some(caller), Some(bearer)) =
-        (oauth.snapshot().bindings.get(&subject).cloned(), controller.current_auth())
-    else {
+    let (Some(caller), Some(bearer)) = (
+        oauth.snapshot().bindings.get(&subject).cloned(),
+        controller.current_auth(),
+    ) else {
         return oauth_error(
             StatusCode::FORBIDDEN,
             "access_denied",
@@ -1285,7 +1278,14 @@ async fn exchange_refresh(
             "refresh token is invalid, expired or already used",
         );
     }
-    issue_access(&oauth, client, resource, subject, &caller, Some(new_refresh))
+    issue_access(
+        &oauth,
+        client,
+        resource,
+        subject,
+        &caller,
+        Some(new_refresh),
+    )
 }
 
 fn issue_tokens(
@@ -1318,11 +1318,9 @@ fn issue_tokens(
             );
         }
     };
-    if let Err(error) = tokio::task::block_in_place(|| {
-        oauth
-            .store
-            .put("refresh", &digest_key(&refresh), &encoded)
-    }) {
+    if let Err(error) =
+        tokio::task::block_in_place(|| oauth.store.put("refresh", &digest_key(&refresh), &encoded))
+    {
         return oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
@@ -1361,11 +1359,9 @@ fn issue_access(
             );
         }
     };
-    if let Err(error) = tokio::task::block_in_place(|| {
-        oauth
-            .store
-            .put("access", &digest_key(&access), &encoded)
-    }) {
+    if let Err(error) =
+        tokio::task::block_in_place(|| oauth.store.put("access", &digest_key(&access), &encoded))
+    {
         return oauth_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
@@ -1463,17 +1459,15 @@ fn parse_url(field: &str, value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn read_secret_file(
-    config_file: &Path,
-    path: PathBuf,
-    field: &str,
-) -> Result<String, String> {
+fn read_secret_file(config_file: &Path, path: PathBuf, field: &str) -> Result<String, String> {
     let path = resolve_path(config_file, path);
     let secret = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read {field} {}: {error}", path.display()))?;
     let secret = secret.trim_end_matches(['\r', '\n']).to_owned();
     if secret.is_empty() || secret.chars().any(char::is_control) {
-        return Err(format!("{field} must contain a non-empty single-line secret"));
+        return Err(format!(
+            "{field} must contain a non-empty single-line secret"
+        ));
     }
     Ok(secret)
 }
@@ -1497,10 +1491,7 @@ fn nonempty(field: &str, value: String) -> Result<String, String> {
     }
 }
 
-fn required<'a>(
-    values: &'a HashMap<String, String>,
-    name: &str,
-) -> Result<&'a str, String> {
+fn required<'a>(values: &'a HashMap<String, String>, name: &str) -> Result<&'a str, String> {
     values
         .get(name)
         .filter(|value| !value.is_empty())
@@ -1552,11 +1543,7 @@ fn base64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn oauth_error(
-    status: StatusCode,
-    code: &'static str,
-    description: impl Into<String>,
-) -> Response {
+fn oauth_error(status: StatusCode, code: &'static str, description: impl Into<String>) -> Response {
     (
         status,
         [(CACHE_CONTROL, "no-store"), (PRAGMA, "no-cache")],
@@ -1582,7 +1569,10 @@ fn redirect_error(redirect: &str, error: &str, state: &str) -> Response {
 fn redirect_to(url: &str) -> Response {
     (
         StatusCode::FOUND,
-        [(LOCATION, url.to_owned()), (CACHE_CONTROL, "no-store".to_owned())],
+        [
+            (LOCATION, url.to_owned()),
+            (CACHE_CONTROL, "no-store".to_owned()),
+        ],
     )
         .into_response()
 }

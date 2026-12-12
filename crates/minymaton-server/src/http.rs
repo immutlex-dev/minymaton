@@ -553,27 +553,26 @@ async fn auth_gate(
     if controller.current_auth().is_none() {
         return next.run(request).await;
     }
-    let authenticated = match tokio::task::block_in_place(|| {
-        controller.authenticate(request.headers())
-    }) {
-        Ok(Some(authenticated)) => authenticated,
-        Ok(None) => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(WWW_AUTHENTICATE, controller.bearer_challenge())],
-                "missing or unrecognized bearer token",
-            )
-                .into_response();
-        }
-        Err(error) => {
-            eprintln!("minymaton-server: OAuth authentication failed: {error}");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "OAuth token storage is unavailable",
-            )
-                .into_response();
-        }
-    };
+    let authenticated =
+        match tokio::task::block_in_place(|| controller.authenticate(request.headers())) {
+            Ok(Some(authenticated)) => authenticated,
+            Ok(None) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(WWW_AUTHENTICATE, controller.bearer_challenge())],
+                    "missing or unrecognized bearer token",
+                )
+                    .into_response();
+            }
+            Err(error) => {
+                eprintln!("minymaton-server: OAuth authentication failed: {error}");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "OAuth token storage is unavailable",
+                )
+                    .into_response();
+            }
+        };
     let (access, oauth_cancel) = authenticated;
     request.extensions_mut().insert(access);
     if let Some(cancel) = oauth_cancel {
