@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 
 
@@ -31,20 +32,25 @@ class Server:
         line = self.process.stdout.readline()
         if not line.startswith("listening on "):
             self.process.wait()
+            self.process.stdout.close()
             self.errors.seek(0)
             diagnostic = self.errors.read().decode()
             self.errors.close()
             raise AssertionError(f"server refused startup: {diagnostic}")
         self.url = line.removeprefix("listening on ").strip()
         self.session = None
-        self.request({
-            "jsonrpc": "2.0", "id": 0, "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25", "capabilities": {},
-                "clientInfo": {"name": "compatibility", "version": "0"},
-            },
-        })
-        self.request({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        try:
+            self.request({
+                "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25", "capabilities": {},
+                    "clientInfo": {"name": "compatibility", "version": "0"},
+                },
+            })
+            self.request({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        except (urllib.error.URLError, ValueError, KeyError):
+            self.close()
+            raise
 
     def call(self, name, arguments):
         result = self.request({
@@ -90,6 +96,7 @@ class Compatibility(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(
             prefix="compatibility-", dir=OPTIONS.work_dir
         )
+        self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
         (self.directory / "tokens.conf").write_text(f"owner\t{secrets.token_hex(32)}\n")
         (self.directory / "github-secret").write_text(secrets.token_hex(32))
@@ -110,9 +117,6 @@ class Compatibility(unittest.TestCase):
         finally:
             baseline.close()
         self.before = self.digest()
-
-    def tearDown(self):
-        self.temporary.cleanup()
 
     def digest(self):
         return hashlib.sha256((self.directory / "queue.sqlite3").read_bytes()).hexdigest()
