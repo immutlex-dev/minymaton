@@ -46,6 +46,57 @@ To serve clients that cannot use SSH, run a reverse proxy on the server host tha
 - **Authentication:** start the server with `--bearer-token-file` (only SHA-256 token digests are kept in memory).
 - **Long polls:** a parked `receive` holds its request open until a commit arrives, so the proxy and anything in front of it must not cut idle requests short.
 
+#### Let clients sign in with GitHub
+
+Add `--oauth-config /etc/minymaton/oauth.toml` alongside `--bearer-token-file`.
+Register a GitHub OAuth App with callback
+`https://mcp.example.com/oauth/callback`, put its secret in a file readable only
+by the server account, and replace the example app ID and numeric GitHub user
+ID below. `owner` must already be enrolled in the bearer-token file.
+
+```toml
+issuer = "https://mcp.example.com"
+resource = "https://mcp.example.com/minymaton/mcp"
+grant_db = "/var/lib/minymaton/oauth-grants.sqlite3"
+
+[github]
+client_id = "YOUR_GITHUB_OAUTH_APP_ID"
+client_secret_file = "/etc/minymaton/github-client-secret"
+authorize_url = "https://github.com/login/oauth/authorize"
+token_url = "https://github.com/login/oauth/access_token"
+user_url = "https://api.github.com/user"
+
+[[subject]]
+github_id = 12345
+caller = "owner"
+
+[[client]]
+client_id = "minymaton-local"
+redirect_uris = ["http://127.0.0.1:8765/callback"]
+```
+
+The pre-registered public client can use `minymaton-local` without a client
+secret, with that exact callback URI, S256 PKCE and the configured `resource`.
+Clients can also register at `/oauth/register`; registration never enrolls a
+caller. GitHub login maps to the existing caller, preserving private-stream
+membership and channel restrictions. Unmapped GitHub users cannot obtain tokens.
+
+Forward `/oauth/*` and both discovery paths
+`/.well-known/oauth-protected-resource` and
+`/.well-known/oauth-protected-resource/minymaton/mcp`, plus
+`/.well-known/oauth-authorization-server`, to the same server without changing
+those paths. The configured issuer is an origin, not a path prefix; metadata
+and redirects do not use incoming Host or Forwarded headers. OAuth-enabled
+servers also accept `/minymaton/mcp` and `/minymaton/mcp/agent/<name>` directly.
+
+Access tokens last five minutes; refresh tokens rotate on use and last thirty
+days. Keep the grant database separate from the queue and preserve it across
+restarts; an existing foreign database or queue-file alias is refused. On Unix,
+`SIGHUP` reloads subject bindings and cancels existing OAuth sessions; removing
+a binding also refuses its access and refresh tokens. Changing `grant_db`
+requires a restart. Without `--oauth-config`, existing bearer authentication
+and routes are unchanged.
+
 ### 3. Hosted isolated channels ("Try it" / multi-tenant)
 
 A single `minymaton-server` instance can host isolated private channels alongside or instead of unscoped team callers:
