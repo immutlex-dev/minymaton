@@ -1607,3 +1607,74 @@ fn constant_time_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
     }
     black_box(diff) == 0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oauth_store::SqliteGrantStore;
+
+    #[test]
+    fn oauth_reload_cancels_authentication_checked_before_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let enrolled_token = random_token("enrolled_", 32).unwrap();
+        let bearer_file = dir.path().join("tokens");
+        fs::write(&bearer_file, format!("owner\t{enrolled_token}\n")).unwrap();
+        let bearer = Arc::new(BearerAuthenticator::load(&bearer_file, 16, 16).unwrap());
+        fs::write(dir.path().join("github-secret"), random_token("", 32).unwrap()).unwrap();
+        let config_file = dir.path().join("oauth.toml");
+        let without_binding = r#"issuer = "https://oauth.example"
+resource = "https://oauth.example/minymaton/mcp"
+grant_db = "grants.sqlite3"
+[github]
+client_id = "reload-test"
+client_secret_file = "github-secret"
+authorize_url = "https://github.example/authorize"
+token_url = "https://github.example/token"
+user_url = "https://github.example/user"
+"#;
+        fs::write(
+            &config_file,
+            format!("{without_binding}\n[[subject]]\ngithub_id = 12345\ncaller = \"owner\"\n"),
+        )
+        .unwrap();
+        let store: Arc<dyn GrantStore> =
+            Arc::new(SqliteGrantStore::open(&dir.path().join("grants.sqlite3"), None).unwrap());
+        let oauth = OAuthService::load(&config_file, Some(&bearer), Arc::clone(&store)).unwrap();
+        let token = random_token("access_", 32).unwrap();
+        store
+            .put(
+                "access",
+                &digest_key(&token),
+                &serde_json::to_string(&TokenPayload {
+                    client_id: "reload-test".to_owned(),
+                    resource: oauth.snapshot().resource.clone(),
+                    subject: "12345".to_owned(),
+                    caller: "owner".to_owned(),
+                    expires_at: now_seconds() + ACCESS_TOKEN_SECONDS,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let controller =
+            AuthController::new(Some(Arc::clone(&bearer)), Some(Arc::clone(&oauth)), 16, 16, false);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        let (_, before) = controller.authenticate(&headers).unwrap().unwrap();
+        assert!(!before.unwrap().is_cancelled());
+
+        fs::write(&config_file, without_binding).unwrap();
+        let revoked = oauth.prepare_reload(&bearer).unwrap();
+        // Force the SIGHUP config-commit boundary after the old binding was checked.
+        *controller.after_oauth_authentication.lock().unwrap() =
+            Some(Box::new(move || oauth.install_reload(revoked)));
+        let (_, cancellation) = controller.authenticate(&headers).unwrap().unwrap();
+        assert!(controller.authenticate(&headers).unwrap().is_none());
+        headers.insert(AUTHORIZATION, format!("Bearer {enrolled_token}").parse().unwrap());
+        let (_, bearer_cancellation) = controller.authenticate(&headers).unwrap().unwrap();
+        assert!(bearer_cancellation.is_none());
+        assert!(
+            cancellation.unwrap().is_cancelled(),
+            "authentication checked a revoked binding but retained a live request cancellation token"
+        );
+    }
+}

@@ -106,6 +106,8 @@ pub(crate) struct AuthController {
     enforce_cluster_enrollment: bool,
     mcp_sessions: OnceSessions,
     agent_sessions: OnceSessions,
+    #[cfg(test)]
+    pub(crate) after_oauth_authentication: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Default)]
@@ -152,6 +154,8 @@ impl AuthController {
             enforce_cluster_enrollment,
             mcp_sessions: OnceSessions::default(),
             agent_sessions: OnceSessions::default(),
+            #[cfg(test)]
+            after_oauth_authentication: Mutex::new(None),
         })
     }
 
@@ -183,8 +187,17 @@ impl AuthController {
         let Some(token) = crate::auth::extract_bearer_token(headers) else {
             return Ok(None);
         };
-        Ok(oauth
-            .authenticate(token, &auth)?
+        let authenticated = oauth.authenticate(token, &auth)?;
+        #[cfg(test)]
+        if let Some(after_authentication) = self
+            .after_oauth_authentication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            after_authentication();
+        }
+        Ok(authenticated
             .map(|access| (access, Some(oauth.cancellation()))))
     }
 
