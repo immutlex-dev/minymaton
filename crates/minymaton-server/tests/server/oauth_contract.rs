@@ -996,8 +996,14 @@ async fn oauth_invalid_github_subject_types_fail_login() {
             let location = response.headers().get(LOCATION).unwrap().to_str().unwrap();
             let redirect = Url::parse(location).unwrap();
             let query: HashMap<_, _> = redirect.query_pairs().into_owned().collect();
-            assert_eq!(query.get("error").map(String::as_str), Some("access_denied"));
-            assert!(!query.contains_key("code"), "malformed identity received an authorization code");
+            assert_eq!(
+                query.get("error").map(String::as_str),
+                Some("access_denied")
+            );
+            assert!(
+                !query.contains_key("code"),
+                "malformed identity received an authorization code"
+            );
         } else {
             rejected(response, "access_denied").await;
         }
