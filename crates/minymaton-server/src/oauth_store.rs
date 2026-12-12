@@ -49,11 +49,8 @@ pub(crate) trait GrantStore: Send + Sync {
     fn get_live(&self, kind: &str, key: &str, now: u64) -> Result<Option<String>, String>;
     fn put(&self, kind: &str, key: &str, value: &str) -> Result<(), String>;
     fn take_live(&self, kind: &str, key: &str, now: u64) -> Result<Option<String>, String>;
-    fn redeem_code(
-        &self,
-        key: &str,
-        expected: CodeRedemption<'_>,
-    ) -> Result<Option<Grant>, String>;
+    fn redeem_code(&self, key: &str, expected: CodeRedemption<'_>)
+    -> Result<Option<Grant>, String>;
     fn rotate_refresh(
         &self,
         key: &str,
@@ -73,7 +70,10 @@ impl SqliteGrantStore {
         if existing {
             let check = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|error| {
-                    format!("cannot read OAuth grant database {}: {error}", path.display())
+                    format!(
+                        "cannot read OAuth grant database {}: {error}",
+                        path.display()
+                    )
                 })?;
             if inventory(&check)? != expected_inventory()? {
                 return Err(format!("{} is not an OAuth grant database", path.display()));
@@ -104,11 +104,17 @@ impl SqliteGrantStore {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )
         .map_err(|error| {
-            format!("cannot open OAuth grant database {}: {error}", path.display())
+            format!(
+                "cannot open OAuth grant database {}: {error}",
+                path.display()
+            )
         })?;
         if !existing && inventory(&conn)?.is_empty() {
             conn.execute_batch(SCHEMA).map_err(|error| {
-                format!("cannot prepare OAuth grant database {}: {error}", path.display())
+                format!(
+                    "cannot prepare OAuth grant database {}: {error}",
+                    path.display()
+                )
             })?;
         } else if inventory(&conn)? != expected_inventory()? {
             return Err(format!("{} is not an OAuth grant database", path.display()));
