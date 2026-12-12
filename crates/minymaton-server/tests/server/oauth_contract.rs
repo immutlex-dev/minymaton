@@ -1122,7 +1122,9 @@ async fn oauth_host_header_cannot_change_discovery_issuer_or_resource() {
         assert_eq!(json_body(response).await[key], expected);
     }
     let (_, grant) = fixture.grant().await;
-    let access = fixture.client(grant["access_token"].as_str().unwrap()).await;
+    let access = fixture
+        .client(grant["access_token"].as_str().unwrap())
+        .await;
     assert_eq!(
         access.call("stream", json!({"action": "list"})).await.ok()["streams"],
         json!(["agents"])

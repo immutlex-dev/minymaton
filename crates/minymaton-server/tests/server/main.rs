@@ -9,6 +9,7 @@ mod description;
 mod discovery;
 mod follow;
 mod live_arrival;
+mod oauth_compatibility;
 mod oauth_contract;
 mod purge;
 mod purge_sqlite;
