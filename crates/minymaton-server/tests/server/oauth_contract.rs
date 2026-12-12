@@ -1,14 +1,28 @@
 //! Public SQLite OAuth contract over the real server's HTTP boundary.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Form, Query, Request, State};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, WWW_AUTHENTICATE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
+use rmcp::model::{ClientCapabilities, ClientConfig, Implementation, ProtocolVersion};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use url::Url;
 
-use crate::common::Server;
+use crate::common::{Lifecycle, McpClient, Server};
 
-const RESOURCE: &str = "https://resource.example/minymaton/mcp";
-const ISSUER: &str = "https://resource.example";
+const REDIRECT: &str = "http://127.0.0.1:9876/callback";
+// Public RFC 7636 appendix B test vector, not an enrolled credential.
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
 fn random_token() -> String {
     let mut bytes = [0u8; 32];
@@ -18,49 +32,314 @@ fn random_token() -> String {
 
 struct Fixture {
     server: Server,
-    _config_dir: TempDir,
+    config_dir: TempDir,
+    issuer: String,
+    resource: String,
+    alice_token: String,
+    bob_token: String,
+    github: Arc<GitHub>,
+    http: reqwest::Client,
+    proxy_task: JoinHandle<()>,
+    github_task: JoinHandle<()>,
+}
+
+struct GitHub {
+    subject: AtomicU64,
+    secret: String,
+    codes: Mutex<HashMap<String, u64>>,
+    tokens: Mutex<HashMap<String, u64>>,
+    authenticated_user_requests: AtomicU64,
+}
+
+async fn github_authorize(
+    State(github): State<Arc<GitHub>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    assert_eq!(query.get("client_id").map(String::as_str), Some("contract-fixture"));
+    let code = random_token();
+    github
+        .codes
+        .lock()
+        .expect("GitHub codes")
+        .insert(code.clone(), github.subject.load(Ordering::SeqCst));
+    let mut redirect = Url::parse(query.get("redirect_uri").expect("upstream redirect"))
+        .expect("upstream redirect URL");
+    redirect
+        .query_pairs_mut()
+        .append_pair("code", &code)
+        .append_pair("state", query.get("state").expect("upstream state"));
+    Redirect::to(redirect.as_str()).into_response()
+}
+
+async fn github_token(
+    State(github): State<Arc<GitHub>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    if form.get("client_id").map(String::as_str) != Some("contract-fixture")
+        || form.get("client_secret") != Some(&github.secret)
+    {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "bad_client"}))).into_response();
+    }
+    let subject = github
+        .codes
+        .lock()
+        .expect("GitHub codes")
+        .remove(form.get("code").expect("upstream authorization code"));
+    let Some(subject) = subject else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "bad_code"}))).into_response();
+    };
+    let token = random_token();
+    github.tokens.lock().expect("GitHub tokens").insert(token.clone(), subject);
+    Json(json!({"access_token": token, "token_type": "bearer", "scope": "read:user"}))
+        .into_response()
+}
+
+async fn github_user(
+    State(github): State<Arc<GitHub>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.strip_prefix("Bearer ").or_else(|| header.strip_prefix("token ")));
+    let subject = token.and_then(|token| github.tokens.lock().expect("GitHub tokens").get(token).copied());
+    let Some(subject) = subject else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    github.authenticated_user_requests.fetch_add(1, Ordering::SeqCst);
+    Json(json!({"id": subject, "login": "fixture-user"})).into_response()
+}
+
+async fn proxy(
+    State(upstream): State<String>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path_and_query().expect("request path").as_str();
+    let path = path.strip_prefix("/minymaton").unwrap_or(path);
+    let body = axum::body::to_bytes(body, 1_048_576).await.expect("proxy request body");
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("proxy HTTP client")
+        .request(parts.method, format!("{upstream}{path}"))
+        .headers(parts.headers)
+        .body(body)
+        .send()
+        .await
+        .expect("forward to real server");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::Body::from_stream(response.bytes_stream());
+    let mut response = (status, body).into_response();
+    *response.headers_mut() = headers;
+    response
 }
 
 impl Fixture {
     async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy listener");
+        let issuer = format!("http://{}", listener.local_addr().expect("proxy address"));
+        let resource = format!("{issuer}/minymaton/mcp");
+        let github_listener = TcpListener::bind("127.0.0.1:0").await.expect("GitHub listener");
+        let github_url = format!("http://{}", github_listener.local_addr().expect("GitHub address"));
+        let github = Arc::new(GitHub {
+            subject: AtomicU64::new(12345),
+            secret: random_token(),
+            codes: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(HashMap::new()),
+            authenticated_user_requests: AtomicU64::new(0),
+        });
+        let routes = Router::new()
+            .route("/authorize", get(github_authorize))
+            .route("/token", post(github_token))
+            .route("/user", get(github_user))
+            .with_state(Arc::clone(&github));
+        let github_task = tokio::spawn(async move {
+            axum::serve(github_listener, routes).await.expect("GitHub fixture server");
+        });
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("config directory");
         let config = dir.path().join("oauth.toml");
         let secret_file = dir.path().join("github-secret");
-        std::fs::write(&secret_file, random_token()).expect("write ephemeral GitHub credential");
+        std::fs::write(&secret_file, &github.secret).expect("write ephemeral GitHub credential");
         std::fs::write(
             &config,
             format!(
-                "issuer = \"{ISSUER}\"\n\
-                 resource = \"{RESOURCE}\"\n\
+                "issuer = \"{issuer}\"\n\
+                 resource = \"{resource}\"\n\
                  [github]\n\
-                 client_id = \"oauth-contract-fixture\"\n\
+                 client_id = \"contract-fixture\"\n\
                  client_secret_file = \"{}\"\n\
-                 authorize_url = \"http://127.0.0.1:1/authorize\"\n\
-                 token_url = \"http://127.0.0.1:1/token\"\n\
-                 user_url = \"http://127.0.0.1:1/user\"\n\
+                 authorize_url = \"{github_url}/authorize\"\n\
+                 token_url = \"{github_url}/token\"\n\
+                 user_url = \"{github_url}/user\"\n\
                  [[subject]]\n\
                  github_id = 12345\n\
-                 caller = \"alice\"\n",
+                 caller = \"alice\"\n\
+                 [[subject]]\n\
+                 github_id = 67890\n\
+                 caller = \"bob\"\n\
+                 [[client]]\n\
+                 client_id = \"pre-registered\"\n\
+                 redirect_uris = [\"{REDIRECT}\"]\n",
                 secret_file.display()
             ),
         )
         .expect("write isolated OAuth configuration");
+        let alice_token = random_token();
+        let bob_token = random_token();
         let server = Server::start_with_bearer_tokens_and_options(
-            &format!("alice\t{}\n", random_token()),
+            &format!("alice\t{alice_token}\nbob\t{bob_token}\n"),
             &["--oauth-config", config.to_str().expect("config path")],
         )
         .await;
+        let routes = Router::new().fallback(proxy).with_state(
+            server.url().strip_suffix("/mcp").expect("upstream base").to_owned(),
+        );
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(listener, routes).await.expect("resource proxy");
+        });
         Self {
             server,
-            _config_dir: dir,
+            config_dir: dir,
+            issuer,
+            resource,
+            alice_token,
+            bob_token,
+            github,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("browser client"),
+            proxy_task,
+            github_task,
         }
     }
 
     fn url(&self, path: &str) -> String {
-        format!(
-            "{}{path}",
-            self.server.url().strip_suffix("/mcp").expect("server base")
+        format!("{}{path}", self.issuer)
+    }
+
+    async fn client(&self, token: &str) -> McpClient {
+        McpClient::connect_as(
+            &self.resource,
+            Some(token),
+            Lifecycle::Discover(ProtocolVersion::V_2026_07_28),
+            ClientCapabilities::default(),
         )
+        .await
+    }
+
+    async fn register(&self) -> String {
+        let response = self.http.post(self.url("/oauth/register"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(json!({
+                "redirect_uris": [REDIRECT],
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"]
+            }).to_string())
+            .send().await.expect("dynamic client registration");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = json_body(response).await;
+        assert!(body.get("client_secret").is_none(), "public clients need no shared secret");
+        body["client_id"].as_str().expect("registered client ID").to_owned()
+    }
+
+    async fn authorize(&self, client: &str, changes: &[(&str, Option<&str>)]) -> reqwest::Response {
+        let mut query = HashMap::from([
+            ("response_type", "code"), ("client_id", client), ("redirect_uri", REDIRECT),
+            ("code_challenge", CHALLENGE), ("code_challenge_method", "S256"),
+            ("state", "downstream-state"), ("resource", self.resource.as_str()),
+        ]);
+        for (key, value) in changes {
+            if let Some(value) = value {
+                query.insert(key, value);
+            } else {
+                query.remove(key);
+            }
+        }
+        let mut url = Url::parse(&self.url("/oauth/authorize")).expect("authorize URL");
+        url.query_pairs_mut().extend_pairs(query);
+        self.http.get(url).send().await.expect("authorization request")
+    }
+
+    async fn code(&self, client: &str) -> String {
+        let response = self.authorize(client, &[]).await;
+        assert!(response.status().is_redirection(), "authorize must redirect to GitHub");
+        let location = response.headers().get(LOCATION).expect("GitHub redirect").to_str().unwrap();
+        let github = self.http.get(location).send().await.expect("GitHub login");
+        assert!(github.status().is_redirection());
+        let location = github.headers().get(LOCATION).expect("callback redirect").to_str().unwrap();
+        let callback = self.http.get(location).send().await.expect("OAuth callback");
+        assert!(callback.status().is_redirection(), "callback must return to the registered client");
+        let redirect = Url::parse(callback.headers().get(LOCATION).expect("client redirect").to_str().unwrap())
+            .expect("client redirect URL");
+        assert_eq!(redirect.origin(), Url::parse(REDIRECT).unwrap().origin());
+        assert_eq!(redirect.path(), "/callback");
+        let query: HashMap<_, _> = redirect.query_pairs().into_owned().collect();
+        assert_eq!(query.get("state").map(String::as_str), Some("downstream-state"));
+        assert_eq!(self.github.authenticated_user_requests.load(Ordering::SeqCst), 1);
+        query.get("code").expect("authorization code").clone()
+    }
+
+    async fn token_request(&self, form: &[(&str, &str)]) -> reqwest::Response {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form.iter().copied()).finish();
+        self.http.post(self.url("/oauth/token"))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body).send().await.expect("token request")
+    }
+
+    async fn exchange(&self, client: &str, code: &str) -> Value {
+        let response = self.token_request(&[
+            ("grant_type", "authorization_code"), ("client_id", client),
+            ("code", code), ("redirect_uri", REDIRECT), ("code_verifier", VERIFIER),
+            ("resource", &self.resource),
+        ]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        let body = json_body(response).await;
+        assert_eq!(body["token_type"].as_str().unwrap().to_ascii_lowercase(), "bearer");
+        assert!(body["expires_in"].as_u64().is_some_and(|seconds| seconds > 0 && seconds <= 3600));
+        assert!(body["access_token"].as_str().is_some_and(|token| !token.is_empty()));
+        assert!(body["refresh_token"].as_str().is_some_and(|token| !token.is_empty()));
+        body
+    }
+
+    async fn grant(&self) -> (String, Value) {
+        let client = self.register().await;
+        let code = self.code(&client).await;
+        let grant = self.exchange(&client, &code).await;
+        (client, grant)
+    }
+
+    async fn refresh(&self, client: &str, token: &str) -> reqwest::Response {
+        self.token_request(&[
+            ("grant_type", "refresh_token"), ("client_id", client),
+            ("refresh_token", token), ("resource", &self.resource),
+        ]).await
+    }
+
+    async fn restart(&mut self) {
+        self.server.restart().await;
+        self.proxy_task.abort();
+        (&mut self.proxy_task).await.expect_err("old proxy cancelled");
+        let listener = TcpListener::bind(self.issuer.strip_prefix("http://").unwrap())
+            .await.expect("rebind proxy");
+        let routes = Router::new().fallback(proxy).with_state(
+            self.server.url().strip_suffix("/mcp").unwrap().to_owned(),
+        );
+        self.proxy_task = tokio::spawn(async move {
+            axum::serve(listener, routes).await.expect("restarted resource proxy");
+        });
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.proxy_task.abort();
+        self.github_task.abort();
     }
 }
 
@@ -68,7 +347,7 @@ async fn json_body(response: reqwest::Response) -> Value {
     serde_json::from_str(&response.text().await.expect("HTTP body")).expect("JSON response")
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oauth_protected_resource_metadata_is_public_at_both_discovery_paths() {
     let fixture = Fixture::start().await;
     let http = reqwest::Client::new();
@@ -79,8 +358,8 @@ async fn oauth_protected_resource_metadata_is_public_at_both_discovery_paths() {
         let response = http.get(fixture.url(path)).send().await.expect("discovery");
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         let body = json_body(response).await;
-        assert_eq!(body["resource"], RESOURCE);
-        assert_eq!(body["authorization_servers"], json!([ISSUER]));
+        assert_eq!(body["resource"], fixture.resource);
+        assert_eq!(body["authorization_servers"], json!([fixture.issuer]));
         assert_eq!(body["bearer_methods_supported"], json!(["header"]));
     }
     assert!(
@@ -89,7 +368,7 @@ async fn oauth_protected_resource_metadata_is_public_at_both_discovery_paths() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oauth_authorization_metadata_advertises_s256_and_refresh() {
     let fixture = Fixture::start().await;
     let response = reqwest::get(fixture.url("/.well-known/oauth-authorization-server"))
@@ -97,15 +376,15 @@ async fn oauth_authorization_metadata_advertises_s256_and_refresh() {
         .expect("authorization metadata");
     assert_eq!(response.status(), StatusCode::OK);
     let body = json_body(response).await;
-    assert_eq!(body["issuer"], ISSUER);
+    assert_eq!(body["issuer"], fixture.issuer);
     assert_eq!(
         body["authorization_endpoint"],
-        format!("{ISSUER}/oauth/authorize")
+        fixture.url("/oauth/authorize")
     );
-    assert_eq!(body["token_endpoint"], format!("{ISSUER}/oauth/token"));
+    assert_eq!(body["token_endpoint"], fixture.url("/oauth/token"));
     assert_eq!(
         body["registration_endpoint"],
-        format!("{ISSUER}/oauth/register")
+        fixture.url("/oauth/register")
     );
     assert_eq!(body["code_challenge_methods_supported"], json!(["S256"]));
     assert_eq!(body["response_types_supported"], json!(["code"]));
@@ -115,13 +394,13 @@ async fn oauth_authorization_metadata_advertises_s256_and_refresh() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oauth_unauthorized_mcp_points_to_resource_metadata() {
     let fixture = Fixture::start().await;
     let http = reqwest::Client::new();
     for url in [
-        fixture.server.url().to_owned(),
-        fixture.server.agent_url("worker"),
+        fixture.resource.clone(),
+        format!("{}/agent/worker", fixture.resource),
     ] {
         let response = http
             .post(url)
@@ -140,9 +419,280 @@ async fn oauth_unauthorized_mcp_points_to_resource_metadata() {
                 .to_str()
                 .expect("ASCII challenge"),
             format!(
-                "Bearer resource_metadata=\"{ISSUER}/.well-known/oauth-protected-resource/minymaton/mcp\""
+                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/minymaton/mcp\"",
+                fixture.issuer
             )
         );
+        let challenge = response.headers().get(WWW_AUTHENTICATE).unwrap().to_str().unwrap();
+        let metadata_url = challenge.strip_prefix("Bearer resource_metadata=\"")
+            .unwrap().strip_suffix('"').unwrap();
+        let metadata = http.get(metadata_url).send().await.expect("follow the advertised discovery URL");
+        assert_eq!(metadata.status(), StatusCode::OK);
+        assert_eq!(json_body(metadata).await["resource"], fixture.resource);
     }
     assert!(fixture.server.requests().is_empty());
+}
+
+async fn rejected(response: reqwest::Response, error: &str) {
+    assert!(response.status().is_client_error(), "OAuth request must be refused");
+    let body = json_body(response).await;
+    assert_eq!(body["error"], error);
+    assert!(body.get("access_token").is_none());
+    assert!(body.get("refresh_token").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_authorization_code_is_single_use() {
+    let fixture = Fixture::start().await;
+    let client = fixture.register().await;
+    let code = fixture.code(&client).await;
+    let _grant = fixture.exchange(&client, &code).await;
+    let replay = fixture.token_request(&[
+        ("grant_type", "authorization_code"), ("client_id", &client),
+        ("code", &code), ("redirect_uri", REDIRECT), ("code_verifier", VERIFIER),
+        ("resource", &fixture.resource),
+    ]).await;
+    rejected(replay, "invalid_grant").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_refresh_rotation_rejects_replay() {
+    let fixture = Fixture::start().await;
+    let (client, original) = fixture.grant().await;
+    let old_refresh = original["refresh_token"].as_str().unwrap();
+    let response = fixture.refresh(&client, old_refresh).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let rotated = json_body(response).await;
+    assert!(rotated["refresh_token"].as_str().is_some_and(|token| token != old_refresh));
+    rejected(fixture.refresh(&client, old_refresh).await, "invalid_grant").await;
+    let client = fixture.client(rotated["access_token"].as_str().unwrap()).await;
+    assert_eq!(client.call("stream", json!({"action": "list"})).await.ok()["streams"], json!(["agents"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_redirect_uri_tampering_is_rejected() {
+    let fixture = Fixture::start().await;
+    let client = fixture.register().await;
+    let response = fixture.authorize(&client, &[("redirect_uri", Some("http://127.0.0.1:9876/other"))]).await;
+    assert!(response.status().is_client_error());
+    assert!(response.headers().get(LOCATION).is_none(), "never redirect to an unregistered URI");
+    let code = fixture.code(&client).await;
+    let response = fixture.token_request(&[
+        ("grant_type", "authorization_code"), ("client_id", &client),
+        ("code", &code), ("redirect_uri", "http://127.0.0.1:9876/callback?injected=1"),
+        ("code_verifier", VERIFIER), ("resource", &fixture.resource),
+    ]).await;
+    rejected(response, "invalid_grant").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_pkce_plain_and_missing_challenge_are_rejected() {
+    let fixture = Fixture::start().await;
+    let client = fixture.register().await;
+    for changes in [
+        vec![("code_challenge_method", Some("plain")), ("code_challenge", Some(VERIFIER))],
+        vec![("code_challenge_method", None)],
+        vec![("code_challenge", None)],
+    ] {
+        let response = fixture.authorize(&client, &changes).await;
+        assert!(response.status().is_client_error(), "PKCE S256 must be mandatory");
+    }
+    assert_eq!(fixture.github.authenticated_user_requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_wrong_and_missing_verifier_are_rejected() {
+    for verifier in [Some(random_token()), None] {
+        let fixture = Fixture::start().await;
+        let client = fixture.register().await;
+        let code = fixture.code(&client).await;
+        let mut form = vec![
+            ("grant_type", "authorization_code"), ("client_id", &client),
+            ("code", &code), ("redirect_uri", REDIRECT), ("resource", &fixture.resource),
+        ];
+        if let Some(verifier) = &verifier {
+            form.push(("code_verifier", verifier.as_str()));
+        }
+        let response = fixture.token_request(&form).await;
+        assert!(response.status().is_client_error());
+        assert!(json_body(response).await.get("access_token").is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_dcr_client_cannot_redeem_another_clients_code() {
+    let fixture = Fixture::start().await;
+    let owner = fixture.register().await;
+    let attacker = fixture.register().await;
+    assert_ne!(owner, attacker);
+    let code = fixture.code(&owner).await;
+    let response = fixture.token_request(&[
+        ("grant_type", "authorization_code"), ("client_id", &attacker),
+        ("code", &code), ("redirect_uri", REDIRECT), ("code_verifier", VERIFIER),
+        ("resource", &fixture.resource),
+    ]).await;
+    rejected(response, "invalid_grant").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_unmapped_github_subject_cannot_get_tokens() {
+    let fixture = Fixture::start().await;
+    fixture.github.subject.store(99999, Ordering::SeqCst);
+    let client = fixture.register().await;
+    let code = fixture.code(&client).await;
+    let response = fixture.token_request(&[
+        ("grant_type", "authorization_code"), ("client_id", &client),
+        ("code", &code), ("redirect_uri", REDIRECT), ("code_verifier", VERIFIER),
+        ("resource", &fixture.resource),
+    ]).await;
+    rejected(response, "access_denied").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_access_token_preserves_caller_and_private_membership() {
+    let fixture = Fixture::start().await;
+    let alice = fixture.client(&fixture.alice_token).await;
+    alice.call("stream", json!({"action": "create", "name": "alice-only", "members": []})).await.ok();
+    let alice_handle = alice.create_subscription("alice-only", "reader").await;
+    fixture.github.subject.store(67890, Ordering::SeqCst);
+    let (_, grant) = fixture.grant().await;
+    let oauth_bob = fixture.client(grant["access_token"].as_str().unwrap()).await;
+    for (tool, args) in [
+        ("publish", json!({"stream": "alice-only", "idempotency_key": "forbidden", "payload": "denied"})),
+        ("subscription", json!({"action": "create", "stream": "alice-only", "label": "outsider"})),
+        ("receive", json!({"handle": alice_handle, "max_events": 1, "max_bytes": 16384, "wait": false})),
+    ] {
+        assert_eq!(oauth_bob.call(tool, args).await.err()["code"], "stream_forbidden");
+    }
+    let bob = fixture.client(&fixture.bob_token).await;
+    let handle = bob.create_subscription("agents", "bob-reader").await;
+    oauth_bob.publish("agents", "oauth-publisher", json!("same-caller")).await;
+    let events = bob.call("receive", json!({"handle": handle, "max_events": 1, "max_bytes": 16384, "wait": false})).await.ok();
+    assert_eq!(events["events"][0]["publisher"], "bob");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_grants_and_refresh_survive_sqlite_restart() {
+    let mut fixture = Fixture::start().await;
+    let (client, grant) = fixture.grant().await;
+    fixture.restart().await;
+    let access = fixture.client(grant["access_token"].as_str().unwrap()).await;
+    assert_eq!(access.call("stream", json!({"action": "list"})).await.ok()["streams"], json!(["agents"]));
+    let response = fixture.refresh(&client, grant["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let refreshed = json_body(response).await;
+    let access = fixture.client(refreshed["access_token"].as_str().unwrap()).await;
+    let handle = access.create_subscription("agents", "after-restart").await;
+    access.publish("agents", "after-restart", json!("durable")).await;
+    let events = access.call("receive", json!({"handle": handle, "max_events": 1, "max_bytes": 16384, "wait": false})).await.ok();
+    assert_eq!(events["events"][0]["publisher"], "alice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_refresh_refuses_removed_subject_mapping() {
+    let mut fixture = Fixture::start().await;
+    let (client, grant) = fixture.grant().await;
+    let config = fixture.config_dir.path().join("oauth.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("[[subject]]\ngithub_id = 12345\ncaller = \"alice\"\n", "")).unwrap();
+    fixture.restart().await;
+    rejected(fixture.refresh(&client, grant["refresh_token"].as_str().unwrap()).await, "invalid_grant").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_token_for_another_resource_is_refused() {
+    let mut fixture = Fixture::start().await;
+    let (client, grant) = fixture.grant().await;
+    let config = fixture.config_dir.path().join("oauth.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace(&fixture.resource, &format!("{}/other/mcp", fixture.issuer))).unwrap();
+    fixture.restart().await;
+    let response = fixture.http.post(&fixture.resource)
+        .bearer_auth(grant["access_token"].as_str().unwrap())
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .body(json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}).to_string())
+        .send().await.expect("wrong-audience MCP request");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    rejected(fixture.refresh(&client, grant["refresh_token"].as_str().unwrap()).await, "invalid_target").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_host_header_cannot_change_discovery_issuer_or_resource() {
+    let fixture = Fixture::start().await;
+    for (path, key, expected) in [
+        ("/.well-known/oauth-protected-resource", "resource", fixture.resource.as_str()),
+        ("/.well-known/oauth-authorization-server", "issuer", fixture.issuer.as_str()),
+    ] {
+        let response = fixture.http.get(fixture.url(path))
+            .header("host", "evil.example")
+            .header("x-forwarded-host", "evil.example")
+            .header("x-forwarded-proto", "https")
+            .send().await.expect("spoofed Host request");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await[key], expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_pre_registered_client_uses_the_same_pkce_flow() {
+    let fixture = Fixture::start().await;
+    let code = fixture.code("pre-registered").await;
+    let grant = fixture.exchange("pre-registered", &code).await;
+    let access = fixture.client(grant["access_token"].as_str().unwrap()).await;
+    assert_eq!(access.call("stream", json!({"action": "list"})).await.ok()["streams"], json!(["agents"]));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_existing_session_cannot_bypass_unenrollment() {
+    let fixture = Fixture::start().await;
+    let (_, grant) = fixture.grant().await;
+    let token = grant["access_token"].as_str().unwrap();
+    let response = fixture.http.post(&fixture.resource)
+        .bearer_auth(token)
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .body(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ClientConfig::new(ClientCapabilities::default(), Implementation::new("oauth-contract", "0"))
+                .with_protocol_version(ProtocolVersion::V_2025_11_25),
+        }).to_string())
+        .send().await.expect("create OAuth session");
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = response.headers().get("mcp-session-id").expect("session ID").clone();
+    let _ = response.bytes().await.unwrap();
+    let before = fixture.http.post(&fixture.resource)
+        .bearer_auth(token)
+        .header("mcp-session-id", &session)
+        .header("mcp-protocol-version", "2025-11-25")
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .body(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).to_string())
+        .send().await.expect("live OAuth session before unenrollment");
+    assert_eq!(before.status(), StatusCode::OK);
+    let _ = before.bytes().await.unwrap();
+
+    let bearer = fixture.client(&fixture.alice_token).await;
+    let handle = bearer.create_subscription("agents", "revocation-witness").await;
+    let mut parked = bearer.start("receive", json!({
+        "handle": handle, "max_events": 1, "max_bytes": 16384, "wait": true
+    })).await;
+    parked.window_open().await;
+    std::fs::write(fixture.server.token_file(), format!("bob\t{}\n", fixture.bob_token)).unwrap();
+    let status = std::process::Command::new("kill")
+        .args(["-HUP", &fixture.server.pid().to_string()])
+        .status().expect("signal enrollment reload");
+    assert!(status.success());
+    assert!(parked.finish_result().await.is_err(), "revocation must terminate the enrolled caller's parked request");
+
+    let response = fixture.http.post(&fixture.resource)
+        .bearer_auth(token)
+        .header("mcp-session-id", session)
+        .header("mcp-protocol-version", "2025-11-25")
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
+        .body(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).to_string())
+        .send().await.expect("old session after unenrollment");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
