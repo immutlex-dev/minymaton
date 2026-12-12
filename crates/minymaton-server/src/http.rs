@@ -36,7 +36,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::BearerAuthenticator;
+use crate::auth::{BearerAuthenticator, OAuthService};
 use crate::request_log::{Carrier, RequestLog};
 use crate::tools::{Agent, DescriptionSpec, Minymaton, Modes};
 
@@ -82,6 +82,9 @@ struct RequestScope {
 #[derive(Clone)]
 pub(crate) struct TokenCancel(pub(crate) CancellationToken);
 
+#[derive(Clone)]
+pub(crate) struct OAuthCancel(pub(crate) CancellationToken);
+
 tokio::task_local! {
     static REQUEST_SCOPE: RequestScope;
 }
@@ -94,6 +97,7 @@ struct AuthState {
 /// Shared authentication and admission state across `/mcp` and `/mcp/agent/{agent}`.
 pub(crate) struct AuthController {
     state: Mutex<AuthState>,
+    oauth: Option<Arc<OAuthService>>,
     reload_lock: tokio::sync::Mutex<()>,
     principal_sessions: Mutex<HashMap<PrincipalKey, VecDeque<(bool, String)>>>,
     inflight_semaphores: Mutex<HashMap<PrincipalKey, Arc<Semaphore>>>,
@@ -123,6 +127,7 @@ impl OnceSessions {
 impl AuthController {
     pub(crate) fn new(
         auth: Option<Arc<BearerAuthenticator>>,
+        oauth: Option<Arc<OAuthService>>,
         max_sessions_per_principal: usize,
         max_concurrent_requests_per_principal: usize,
         enforce_cluster_enrollment: bool,
@@ -138,6 +143,7 @@ impl AuthController {
                 auth,
                 token_cancels: cancels,
             }),
+            oauth,
             reload_lock: tokio::sync::Mutex::new(()),
             principal_sessions: Mutex::new(HashMap::new()),
             inflight_semaphores: Mutex::new(HashMap::new()),
@@ -155,6 +161,43 @@ impl AuthController {
             .unwrap_or_else(PoisonError::into_inner)
             .auth
             .clone()
+    }
+
+    pub(crate) fn oauth(&self) -> Option<Arc<OAuthService>> {
+        self.oauth.clone()
+    }
+
+    pub(crate) fn authenticate(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Option<(Access, Option<CancellationToken>)>, String> {
+        let Some(auth) = self.current_auth() else {
+            return Ok(None);
+        };
+        if let Some(access) = auth.authenticate(headers) {
+            return Ok(Some((access, None)));
+        }
+        let Some(oauth) = &self.oauth else {
+            return Ok(None);
+        };
+        let Some(token) = crate::auth::extract_bearer_token(headers) else {
+            return Ok(None);
+        };
+        Ok(oauth
+            .authenticate(token, &auth)?
+            .map(|access| (access, Some(oauth.cancellation()))))
+    }
+
+    pub(crate) fn bearer_challenge(&self) -> String {
+        self.oauth.as_ref().map_or_else(
+            || "Bearer".to_owned(),
+            |oauth| {
+                format!(
+                    "Bearer resource_metadata=\"{}\"",
+                    oauth.resource_metadata_url()
+                )
+            },
+        )
     }
 
     /// Atomically verifies under a single lock that `base`'s token digest is
@@ -438,9 +481,19 @@ fn router(
         sessions: agent_sessions,
         queue: Arc::clone(&mcp_gate.queue),
     };
-    let mut router = Router::new()
+    let mut mcp_router = Router::new()
         .route(
             "/mcp",
+            post_service(service.clone())
+                .get_service(service.clone())
+                .delete_service(service.clone())
+                .route_layer(middleware::from_fn_with_state(
+                    mcp_gate.clone(),
+                    session_gate,
+                )),
+        )
+        .route(
+            "/minymaton/mcp",
             post_service(service.clone())
                 .get_service(service.clone())
                 .delete_service(service)
@@ -450,18 +503,34 @@ fn router(
             "/mcp/agent/{agent}",
             post_service(agent_service.clone())
                 .get_service(agent_service.clone())
+                .delete_service(agent_service.clone())
+                .route_layer(middleware::from_fn_with_state(
+                    agent_gate.clone(),
+                    session_gate,
+                ))
+                .route_layer(middleware::from_fn(name_agent)),
+        )
+        .route(
+            "/minymaton/mcp/agent/{agent}",
+            post_service(agent_service.clone())
+                .get_service(agent_service.clone())
                 .delete_service(agent_service)
                 .route_layer(middleware::from_fn_with_state(agent_gate, session_gate))
                 .route_layer(middleware::from_fn(name_agent)),
         );
     if let Some(log) = request_log {
-        router = router.layer(middleware::from_fn_with_state(
+        mcp_router = mcp_router.layer(middleware::from_fn_with_state(
             Arc::new(Logging { log, limit }),
             log_messages,
         ));
     }
-    router = router.layer(middleware::from_fn_with_state(auth, auth_gate));
-    router
+    let controller = Arc::clone(&auth);
+    mcp_router = mcp_router.layer(middleware::from_fn_with_state(auth, auth_gate));
+    if controller.oauth().is_some() {
+        crate::auth::oauth_router(controller).merge(mcp_router)
+    } else {
+        mcp_router
+    }
 }
 
 #[derive(Clone)]
@@ -478,18 +547,35 @@ async fn auth_gate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(auth) = controller.current_auth() else {
+    if controller.current_auth().is_none() {
         return next.run(request).await;
+    }
+    let authenticated = match tokio::task::block_in_place(|| {
+        controller.authenticate(request.headers())
+    }) {
+        Ok(Some(authenticated)) => authenticated,
+        Ok(None) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(WWW_AUTHENTICATE, controller.bearer_challenge())],
+                "missing or unrecognized bearer token",
+            )
+                .into_response();
+        }
+        Err(error) => {
+            eprintln!("minymaton-server: OAuth authentication failed: {error}");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "OAuth token storage is unavailable",
+            )
+                .into_response();
+        }
     };
-    let Some(access) = auth.authenticate(request.headers()) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(WWW_AUTHENTICATE, "Bearer")],
-            "missing or unrecognized bearer token",
-        )
-            .into_response();
-    };
+    let (access, oauth_cancel) = authenticated;
     request.extensions_mut().insert(access);
+    if let Some(cancel) = oauth_cancel {
+        request.extensions_mut().insert(OAuthCancel(cancel));
+    }
     next.run(request).await
 }
 
@@ -527,7 +613,7 @@ async fn session_gate(State(gate): State<GateState>, mut request: Request, next:
         let Some(cancel) = gate.auth.token_cancel(digest) else {
             return (
                 StatusCode::UNAUTHORIZED,
-                [(WWW_AUTHENTICATE, "Bearer")],
+                [(WWW_AUTHENTICATE, gate.auth.bearer_challenge())],
                 "bearer token has been revoked",
             )
                 .into_response();
@@ -535,7 +621,7 @@ async fn session_gate(State(gate): State<GateState>, mut request: Request, next:
         if cancel.is_cancelled() {
             return (
                 StatusCode::UNAUTHORIZED,
-                [(WWW_AUTHENTICATE, "Bearer")],
+                [(WWW_AUTHENTICATE, gate.auth.bearer_challenge())],
                 "bearer token has been revoked",
             )
                 .into_response();
@@ -562,7 +648,7 @@ async fn session_gate(State(gate): State<GateState>, mut request: Request, next:
             let _ = gate.sessions.close_session(&Arc::from(sid.as_str())).await;
             return (
                 StatusCode::UNAUTHORIZED,
-                [(WWW_AUTHENTICATE, "Bearer")],
+                [(WWW_AUTHENTICATE, gate.auth.bearer_challenge())],
                 "session bearer token has been revoked",
             )
                 .into_response();
@@ -595,9 +681,20 @@ async fn session_gate(State(gate): State<GateState>, mut request: Request, next:
     };
     let mut enrollment_rx = gate.queue.enrollment_signal();
     let _ = enrollment_rx.borrow_and_update();
+    let oauth_cancel = request
+        .extensions()
+        .get::<OAuthCancel>()
+        .map(|cancel| cancel.0.clone());
 
     let run_future = REQUEST_SCOPE.scope(scope, next.run(request));
     let response = if let Some(cancel) = &token_cancel {
+        let oauth_wait = async {
+            if let Some(cancel) = &oauth_cancel {
+                cancel.cancelled().await;
+            } else {
+                std::future::pending().await
+            }
+        };
         let mut rx = enrollment_rx.clone();
         let queue = Arc::clone(&gate.queue);
         tokio::select! {
@@ -605,10 +702,17 @@ async fn session_gate(State(gate): State<GateState>, mut request: Request, next:
             () = cancel.cancelled() => {
                 return (
                     StatusCode::UNAUTHORIZED,
-                    [(WWW_AUTHENTICATE, "Bearer")],
+                    [(WWW_AUTHENTICATE, gate.auth.bearer_challenge())],
                     "bearer token has been revoked",
                 )
                     .into_response();
+            }
+            () = oauth_wait => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(WWW_AUTHENTICATE, gate.auth.bearer_challenge())],
+                    "OAuth subject mapping changed",
+                ).into_response();
             }
             Ok(()) = rx.changed(), if expected_digest.is_some() => {
                 if queue.active_enrollment() != expected_digest {
@@ -627,7 +731,23 @@ async fn session_gate(State(gate): State<GateState>, mut request: Request, next:
             resp = run_future => resp,
         }
     } else {
-        run_future.await
+        let oauth_wait = async {
+            if let Some(cancel) = &oauth_cancel {
+                cancel.cancelled().await;
+            } else {
+                std::future::pending().await
+            }
+        };
+        tokio::select! {
+            () = oauth_wait => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(WWW_AUTHENTICATE, gate.auth.bearer_challenge())],
+                    "OAuth subject mapping changed",
+                ).into_response();
+            }
+            response = run_future => response,
+        }
     };
 
     if is_delete && let Some(sid) = &session_id {
@@ -641,20 +761,34 @@ async fn session_gate(State(gate): State<GateState>, mut request: Request, next:
             body.into_data_stream(),
             permit,
             token_cancel,
+            oauth_cancel,
             enrollment_rx,
             expected_digest,
             body_queue,
         ),
-        |(mut stream, permit, cancel, mut enrollment_rx, expected_digest, body_queue)| async move {
+        |(
+            mut stream,
+            permit,
+            cancel,
+            oauth_cancel,
+            mut enrollment_rx,
+            expected_digest,
+            body_queue,
+        )| async move {
             let item = if let Some(cancel) = &cancel {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => None,
+                    () = wait_for_cancel(oauth_cancel.clone()) => None,
                     Ok(()) = enrollment_rx.changed(), if expected_digest.is_some() => {
                         if body_queue.active_enrollment() != expected_digest {
                             None
                         } else {
-                            stream.next().await
+                            tokio::select! {
+                                biased;
+                                () = wait_for_cancel(oauth_cancel.clone()) => None,
+                                next = stream.next() => next,
+                            }
                         }
                     }
                     next = stream.next() => next,
@@ -669,6 +803,7 @@ async fn session_gate(State(gate): State<GateState>, mut request: Request, next:
                         stream,
                         permit,
                         cancel,
+                        oauth_cancel,
                         enrollment_rx,
                         expected_digest,
                         body_queue,
@@ -678,6 +813,14 @@ async fn session_gate(State(gate): State<GateState>, mut request: Request, next:
         },
     );
     Response::from_parts(parts, Body::from_stream(stream))
+}
+
+async fn wait_for_cancel(cancel: Option<CancellationToken>) {
+    if let Some(cancel) = cancel {
+        cancel.cancelled().await;
+    } else {
+        std::future::pending().await
+    }
 }
 
 /// Hands the handler the agent the path names. A name follows the rules for
@@ -909,6 +1052,7 @@ impl SessionManager for NoResumeSessions {
 
 pub(crate) fn default_auth_controller() -> Arc<AuthController> {
     AuthController::new(
+        None,
         None,
         MAX_SESSIONS_PER_PRINCIPAL,
         MAX_CONCURRENT_REQUESTS_PER_PRINCIPAL,

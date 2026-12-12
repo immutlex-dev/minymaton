@@ -14,7 +14,7 @@ mod wire;
 
 pub use api::{StreamArgs, StreamResult, SubscriptionArgs, SubscriptionResult};
 pub use error::{ErrorCode, ToolError};
-pub use ids::{INBOX_PREFIX, inbox_uri};
+pub use ids::{INBOX_PREFIX, inbox_uri, unix_seconds};
 pub use ops::{
     OutputFormat, render_stream_to_string, render_subscription_to_string, stream_to_string,
     subscription_to_string,
