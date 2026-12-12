@@ -16,7 +16,7 @@ use axum::extract::{Form, Query, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::http::header::{
-    ACCEPT, AUTHORIZATION, CACHE_CONTROL, LOCATION, PRAGMA,
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, LOCATION, PRAGMA, USER_AGENT,
 };
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
@@ -36,6 +36,7 @@ const ACCESS_TOKEN_SECONDS: u64 = 300;
 const REFRESH_TOKEN_SECONDS: u64 = 30 * 24 * 60 * 60;
 const PENDING_SECONDS: u64 = 300;
 const CODE_SECONDS: u64 = 300;
+const GITHUB_USER_AGENT: &str = "minymaton-server";
 const MIN_TOKEN_BYTES: usize = 32;
 const NAME_LIMIT: usize = 128;
 
@@ -914,6 +915,7 @@ async fn callback(
         .http
         .post(config.github.token_url.clone())
         .header(ACCEPT, "application/json")
+        .header(USER_AGENT, GITHUB_USER_AGENT)
         .form(&[
             ("client_id", config.github.client_id.as_str()),
             ("client_secret", config.github.client_secret.as_str()),
@@ -961,6 +963,7 @@ async fn callback(
         .http
         .get(config.github.user_url.clone())
         .header(ACCEPT, "application/vnd.github+json")
+        .header(USER_AGENT, GITHUB_USER_AGENT)
         .bearer_auth(upstream.access_token)
         .send()
         .await

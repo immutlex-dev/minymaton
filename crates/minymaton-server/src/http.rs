@@ -493,13 +493,6 @@ fn router(
                 )),
         )
         .route(
-            "/minymaton/mcp",
-            post_service(service.clone())
-                .get_service(service.clone())
-                .delete_service(service)
-                .route_layer(middleware::from_fn_with_state(mcp_gate, session_gate)),
-        )
-        .route(
             "/mcp/agent/{agent}",
             post_service(agent_service.clone())
                 .get_service(agent_service.clone())
@@ -509,15 +502,25 @@ fn router(
                     session_gate,
                 ))
                 .route_layer(middleware::from_fn(name_agent)),
-        )
-        .route(
-            "/minymaton/mcp/agent/{agent}",
-            post_service(agent_service.clone())
-                .get_service(agent_service.clone())
-                .delete_service(agent_service)
-                .route_layer(middleware::from_fn_with_state(agent_gate, session_gate))
-                .route_layer(middleware::from_fn(name_agent)),
         );
+    if auth.oauth().is_some() {
+        mcp_router = mcp_router
+            .route(
+                "/minymaton/mcp",
+                post_service(service.clone())
+                    .get_service(service.clone())
+                    .delete_service(service)
+                    .route_layer(middleware::from_fn_with_state(mcp_gate, session_gate)),
+            )
+            .route(
+                "/minymaton/mcp/agent/{agent}",
+                post_service(agent_service.clone())
+                    .get_service(agent_service.clone())
+                    .delete_service(agent_service)
+                    .route_layer(middleware::from_fn_with_state(agent_gate, session_gate))
+                    .route_layer(middleware::from_fn(name_agent)),
+            );
+    }
     if let Some(log) = request_log {
         mcp_router = mcp_router.layer(middleware::from_fn_with_state(
             Arc::new(Logging { log, limit }),
