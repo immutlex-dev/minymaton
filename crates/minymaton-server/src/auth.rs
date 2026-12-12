@@ -1627,7 +1627,11 @@ mod tests {
         let bearer_file = dir.path().join("tokens");
         fs::write(&bearer_file, format!("owner\t{enrolled_token}\n")).unwrap();
         let bearer = Arc::new(BearerAuthenticator::load(&bearer_file, 16, 16).unwrap());
-        fs::write(dir.path().join("github-secret"), random_token("", 32).unwrap()).unwrap();
+        fs::write(
+            dir.path().join("github-secret"),
+            random_token("", 32).unwrap(),
+        )
+        .unwrap();
         let config_file = dir.path().join("oauth.toml");
         let without_binding = r#"issuer = "https://oauth.example"
 resource = "https://oauth.example/minymaton/mcp"
@@ -1662,8 +1666,13 @@ user_url = "https://github.example/user"
                 .unwrap(),
             )
             .unwrap();
-        let controller =
-            AuthController::new(Some(Arc::clone(&bearer)), Some(Arc::clone(&oauth)), 16, 16, false);
+        let controller = AuthController::new(
+            Some(Arc::clone(&bearer)),
+            Some(Arc::clone(&oauth)),
+            16,
+            16,
+            false,
+        );
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
         let (_, before) = controller.authenticate(&headers).unwrap().unwrap();
@@ -1676,7 +1685,10 @@ user_url = "https://github.example/user"
             Some(Box::new(move || oauth.install_reload(revoked)));
         let (_, cancellation) = controller.authenticate(&headers).unwrap().unwrap();
         assert!(controller.authenticate(&headers).unwrap().is_none());
-        headers.insert(AUTHORIZATION, format!("Bearer {enrolled_token}").parse().unwrap());
+        headers.insert(
+            AUTHORIZATION,
+            format!("Bearer {enrolled_token}").parse().unwrap(),
+        );
         let (_, bearer_cancellation) = controller.authenticate(&headers).unwrap().unwrap();
         assert!(bearer_cancellation.is_none());
         assert!(
