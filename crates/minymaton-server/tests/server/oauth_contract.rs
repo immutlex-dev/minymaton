@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Form, Query, Request, State};
@@ -50,6 +50,7 @@ struct Fixture {
 
 struct GitHub {
     subject: AtomicU64,
+    require_user_agent: AtomicBool,
     secret: String,
     codes: Mutex<HashMap<String, u64>>,
     tokens: Mutex<HashMap<String, u64>>,
@@ -115,6 +116,13 @@ async fn github_user(
     State(github): State<Arc<GitHub>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    if github.require_user_agent.load(Ordering::SeqCst)
+        && headers
+            .get("user-agent")
+            .is_none_or(|value| value.as_bytes().is_empty())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let token = headers
         .get(AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
@@ -189,6 +197,7 @@ impl Fixture {
         );
         let github = Arc::new(GitHub {
             subject: AtomicU64::new(12345),
+            require_user_agent: AtomicBool::new(false),
             secret: random_token(),
             codes: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
@@ -521,6 +530,39 @@ impl Drop for Fixture {
 
 async fn json_body(response: reqwest::Response) -> Value {
     serde_json::from_str(&response.text().await.expect("HTTP body")).expect("JSON response")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_disabled_preserves_original_route_surface() {
+    let token = random_token();
+    let server = Server::start_with_bearer_tokens(&format!("alice\t{token}\n")).await;
+    let base = server.url().strip_suffix("/mcp").unwrap();
+    let http = reqwest::Client::new();
+    for path in ["/minymaton/mcp", "/minymaton/mcp/agent/worker"] {
+        let response = http.post(format!("{base}{path}"))
+            .bearer_auth(&token)
+            .header(ACCEPT, "application/json, text/event-stream")
+            .header(CONTENT_TYPE, "application/json")
+            .body(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": ClientConfig::new(ClientCapabilities::default(), Implementation::new("oauth-disabled", "0"))
+                    .with_protocol_version(ProtocolVersion::V_2025_11_25),
+            }).to_string())
+            .send().await.expect("OAuth-disabled prefixed request");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_github_login_sends_required_user_agent() {
+    let fixture = Fixture::start().await;
+    fixture.github.require_user_agent.store(true, Ordering::SeqCst);
+    let (_, grant) = fixture.grant().await;
+    let access = fixture.client(grant["access_token"].as_str().unwrap()).await;
+    assert_eq!(
+        access.call("stream", json!({"action": "list"})).await.ok()["streams"],
+        json!(["agents"])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
