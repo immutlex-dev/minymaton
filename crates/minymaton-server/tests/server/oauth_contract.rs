@@ -1,6 +1,9 @@
 //! Public SQLite OAuth contract over the real server's HTTP boundary.
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +40,7 @@ struct Fixture {
     resource: String,
     alice_token: String,
     bob_token: String,
+    witness_token: String,
     github: Arc<GitHub>,
     http: reqwest::Client,
     proxy_task: JoinHandle<()>,
@@ -199,6 +203,7 @@ impl Fixture {
             format!(
                 "issuer = \"{issuer}\"\n\
                  resource = \"{resource}\"\n\
+                 grant_db = \"{}\"\n\
                  [github]\n\
                  client_id = \"contract-fixture\"\n\
                  client_secret_file = \"{}\"\n\
@@ -214,14 +219,16 @@ impl Fixture {
                  [[client]]\n\
                  client_id = \"pre-registered\"\n\
                  redirect_uris = [\"{REDIRECT}\"]\n",
+                dir.path().join("grants.sqlite3").display(),
                 secret_file.display()
             ),
         )
         .expect("write isolated OAuth configuration");
         let alice_token = random_token();
         let bob_token = random_token();
+        let witness_token = random_token();
         let server = Server::start_with_bearer_tokens_and_options(
-            &format!("alice\t{alice_token}\nbob\t{bob_token}\n"),
+            &format!("alice\t{alice_token}\nbob\t{bob_token}\nwitness\t{witness_token}\n"),
             &["--oauth-config", config.to_str().expect("config path")],
         )
         .await;
@@ -242,6 +249,7 @@ impl Fixture {
             resource,
             alice_token,
             bob_token,
+            witness_token,
             github,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -377,16 +385,32 @@ impl Fixture {
     }
 
     async fn token_request(&self, form: &[(&str, &str)]) -> reqwest::Response {
+        self.token_request_at(&self.url("/oauth/token"), form).await
+    }
+
+    async fn token_request_at(&self, url: &str, form: &[(&str, &str)]) -> reqwest::Response {
         let body = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(form.iter().copied())
             .finish();
         self.http
-            .post(self.url("/oauth/token"))
+            .post(url)
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(body)
             .send()
             .await
             .expect("token request")
+    }
+
+    async fn second_gateway(&self) -> Server {
+        let config = self.config_dir.path().join("oauth.toml");
+        Server::start_with_bearer_tokens_and_options(
+            &format!(
+                "alice\t{}\nbob\t{}\nwitness\t{}\n",
+                self.alice_token, self.bob_token, self.witness_token,
+            ),
+            &["--oauth-config", config.to_str().expect("config path")],
+        )
+        .await
     }
 
     async fn exchange(&self, client: &str, code: &str) -> Value {
@@ -582,6 +606,95 @@ async fn rejected(response: reqwest::Response, error: &str) {
     assert!(body.get("refresh_token").is_none());
 }
 
+async fn refused_start(db: PathBuf, config: PathBuf, tokens: PathBuf) -> String {
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_minymaton-server"))
+            .args(["--listen", "127.0.0.1:0"])
+            .arg("--db").arg(db)
+            .arg("--oauth-config").arg(config)
+            .arg("--bearer-token-file").arg(tokens)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().expect("run startup refusal");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("startup stdout"))
+            .read_line(&mut line).expect("startup readiness or EOF");
+        if !line.is_empty() {
+            child.kill().expect("stop unexpectedly admitted server");
+        }
+        let output = child.wait_with_output().expect("reap refused server");
+        assert!(line.is_empty(), "invalid OAuth configuration was admitted");
+        assert!(!output.status.success(), "invalid OAuth configuration must fail startup");
+        String::from_utf8(output.stderr).expect("UTF-8 startup error")
+    }).await.expect("startup observer")
+}
+
+fn checkpoint(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("open stopped database");
+    connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").expect("checkpoint stopped database");
+    connection.close().expect("close checkpoint connection");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_foreign_grant_schema_is_refused_without_writes() {
+    let fixture = Fixture::start().await;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let grants = dir.path().join("foreign.sqlite3");
+    let conn = rusqlite::Connection::open(&grants).unwrap();
+    conn.execute_batch("CREATE TABLE unrelated (value TEXT); INSERT INTO unrelated VALUES ('preserve');").unwrap();
+    conn.close().unwrap();
+    let before = std::fs::read(&grants).unwrap();
+    let original = fixture.config_dir.path().join("grants.sqlite3");
+    let config = dir.path().join("oauth.toml");
+    let text = std::fs::read_to_string(fixture.config_dir.path().join("oauth.toml")).unwrap();
+    std::fs::write(&config, text.replace(original.to_str().unwrap(), grants.to_str().unwrap())).unwrap();
+    let error = refused_start(dir.path().join("queue.sqlite3"), config, fixture.server.token_file()).await;
+    assert!(error.contains("grant"), "the grant schema must be the refusal reason");
+    assert!(std::fs::read(&grants).unwrap() == before, "foreign database bytes changed on refusal");
+    assert!(!dir.path().join("foreign.sqlite3-wal").exists());
+    assert!(!dir.path().join("foreign.sqlite3-shm").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_grant_database_cannot_alias_the_queue() {
+    let mut fixture = Fixture::start().await;
+    fixture.server.stop();
+    let queue = fixture.server.db_path();
+    checkpoint(&queue);
+    let before = std::fs::read(&queue).unwrap();
+    let alias = fixture.config_dir.path().join("queue-alias.sqlite3");
+    std::fs::hard_link(&queue, &alias).expect("same-inode alias");
+    let original = fixture.config_dir.path().join("grants.sqlite3");
+    let config = fixture.config_dir.path().join("alias.toml");
+    let text = std::fs::read_to_string(fixture.config_dir.path().join("oauth.toml")).unwrap();
+    std::fs::write(&config, text.replace(original.to_str().unwrap(), alias.to_str().unwrap())).unwrap();
+    let error = refused_start(queue.clone(), config, fixture.server.token_file()).await;
+    assert!(error.contains("grant"), "the grant alias must be the refusal reason");
+    assert!(std::fs::read(&queue).unwrap() == before, "queue bytes changed on alias refusal");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_invalid_configuration_fails_before_creating_a_queue() {
+    let fixture = Fixture::start().await;
+    let text = std::fs::read_to_string(fixture.config_dir.path().join("oauth.toml")).unwrap();
+    let cases = [
+        text.replace(&format!("issuer = \"{}\"\n", fixture.issuer), ""),
+        text.replace(&format!("resource = \"{}\"\n", fixture.resource), ""),
+        text.replace("github_id = 12345", "github_id = \"12345\""),
+        text.replace("caller = \"alice\"", "caller = \"not-enrolled\""),
+        text.replace("caller = \"alice\"", "caller = \"\""),
+    ];
+    for text in cases {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let config = dir.path().join("invalid.toml");
+        let queue = dir.path().join("queue.sqlite3");
+        std::fs::write(&config, text).unwrap();
+        refused_start(queue.clone(), config, fixture.server.token_file()).await;
+        assert!(!queue.exists(), "invalid configuration created a queue");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oauth_authorization_code_is_single_use() {
     let fixture = Fixture::start().await;
@@ -622,6 +735,68 @@ async fn oauth_refresh_rotation_rejects_replay() {
         client.call("stream", json!({"action": "list"})).await.ok()["streams"],
         json!(["agents"])
     );
+}
+
+async fn one_winner(first: reqwest::Response, second: reqwest::Response) {
+    assert_eq!(
+        usize::from(first.status() == StatusCode::OK)
+            + usize::from(second.status() == StatusCode::OK),
+        1,
+        "exactly one gateway may consume a one-use credential"
+    );
+    let loser = if first.status() == StatusCode::OK {
+        second
+    } else {
+        first
+    };
+    rejected(loser, "invalid_grant").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_two_gateways_cannot_redeem_the_same_code() {
+    let fixture = Fixture::start().await;
+    let client = fixture.register().await;
+    let code = fixture.code(&client).await;
+    let second = fixture.second_gateway().await;
+    let second_token = format!(
+        "{}/oauth/token",
+        second.url().strip_suffix("/mcp").unwrap()
+    );
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", client.as_str()),
+        ("code", code.as_str()),
+        ("redirect_uri", REDIRECT),
+        ("code_verifier", VERIFIER),
+        ("resource", fixture.resource.as_str()),
+    ];
+    let (first, second) = tokio::join!(
+        fixture.token_request(&form),
+        fixture.token_request_at(&second_token, &form),
+    );
+    one_winner(first, second).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_two_gateways_cannot_rotate_the_same_refresh_token() {
+    let fixture = Fixture::start().await;
+    let (client, grant) = fixture.grant().await;
+    let second = fixture.second_gateway().await;
+    let second_token = format!(
+        "{}/oauth/token",
+        second.url().strip_suffix("/mcp").unwrap()
+    );
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("client_id", client.as_str()),
+        ("refresh_token", grant["refresh_token"].as_str().unwrap()),
+        ("resource", fixture.resource.as_str()),
+    ];
+    let (first, second) = tokio::join!(
+        fixture.token_request(&form),
+        fixture.token_request_at(&second_token, &form),
+    );
+    one_winner(first, second).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -960,7 +1135,7 @@ async fn oauth_existing_session_cannot_bypass_unenrollment() {
     assert_eq!(before.status(), StatusCode::OK);
     let _ = before.bytes().await.unwrap();
 
-    let bearer = fixture.client(&fixture.alice_token).await;
+    let bearer = fixture.client(&fixture.witness_token).await;
     let handle = bearer
         .create_subscription("agents", "revocation-witness")
         .await;
@@ -973,11 +1148,16 @@ async fn oauth_existing_session_cannot_bypass_unenrollment() {
         )
         .await;
     parked.window_open().await;
+    let config = fixture.config_dir.path().join("oauth.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
-        fixture.server.token_file(),
-        format!("bob\t{}\n", fixture.bob_token),
+        &config,
+        text.replace("[[subject]]\ngithub_id = 12345\ncaller = \"alice\"\n", ""),
     )
     .unwrap();
+    std::fs::write(fixture.server.token_file(), format!(
+        "alice\t{}\nbob\t{}\n", fixture.alice_token, fixture.bob_token,
+    )).unwrap();
     let status = std::process::Command::new("kill")
         .args(["-HUP", &fixture.server.pid().to_string()])
         .status()
@@ -986,6 +1166,12 @@ async fn oauth_existing_session_cannot_bypass_unenrollment() {
     assert!(
         parked.finish_result().await.is_err(),
         "revocation must terminate the enrolled caller's parked request"
+    );
+    let still_enrolled = fixture.client(&fixture.alice_token).await;
+    assert_eq!(
+        still_enrolled.call("stream", json!({"action": "list"})).await.ok()["streams"],
+        json!(["agents"]),
+        "removing the OAuth subject must not revoke the original bearer credential"
     );
 
     let response = fixture
