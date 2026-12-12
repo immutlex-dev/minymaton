@@ -18,6 +18,14 @@ pub fn inbox_uri(handle: &str) -> String {
     format!("{INBOX_PREFIX}{handle}")
 }
 
+/// The wall-clock Unix seconds used for opaque token expiration metadata.
+pub fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// The handle an inbox address names, if it names one.
 pub(crate) fn inbox_handle(uri: &str) -> Option<&str> {
     uri.strip_prefix(INBOX_PREFIX)

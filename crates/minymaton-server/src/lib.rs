@@ -4,6 +4,7 @@
 mod auth;
 mod cli;
 mod http;
+mod oauth_store;
 #[doc(hidden)]
 pub mod mcp_http;
 mod request_log;
@@ -18,11 +19,12 @@ use minymaton_core::{
     RESULT_LIMIT,
 };
 
-use crate::auth::BearerAuthenticator;
+use crate::auth::{BearerAuthenticator, OAuthService};
 use crate::http::AuthController;
+use crate::oauth_store::{GrantStore, SqliteGrantStore};
 use crate::request_log::RequestLog;
 
-const USAGE: &str = "usage: minymaton-server --listen 127.0.0.1:PORT --db PATH [--request-log FILE] [--description-stream NAME --description-subscription LABEL] [--delivery description|tools|description,tools] [--batch-bytes N] [--bearer-token-file FILE] [--max-retained-events-per-channel N] [--max-subscriptions-per-channel N] [--max-bound-channels N] [--max-enrolled-tokens N] [--max-sessions-per-principal N] [--max-concurrent-requests-per-principal N]
+const USAGE: &str = "usage: minymaton-server --listen 127.0.0.1:PORT --db PATH [--request-log FILE] [--description-stream NAME --description-subscription LABEL] [--delivery description|tools|description,tools] [--batch-bytes N] [--bearer-token-file FILE] [--oauth-config FILE] [--max-retained-events-per-channel N] [--max-subscriptions-per-channel N] [--max-bound-channels N] [--max-enrolled-tokens N] [--max-sessions-per-principal N] [--max-concurrent-requests-per-principal N]
        minymaton-server --retire-channel CHANNEL --db PATH (exits 3 if no stream is named CHANNEL)
        minymaton-server --activate-enrollment FILE [--expected-enrollment-digest HEX] --db PATH";
 
@@ -143,6 +145,17 @@ async fn serve_options(
         })
         .transpose()?
         .map(Arc::new);
+    let oauth = options
+        .oauth_config
+        .as_deref()
+        .map(|path| {
+            let grant_path = OAuthService::grant_db_path(path)?
+                .ok_or_else(|| "--oauth-config needs grant_db when the queue uses --db".to_owned())?;
+            let store: Arc<dyn GrantStore> =
+                Arc::new(SqliteGrantStore::open(&grant_path, Some(&options.db))?);
+            OAuthService::load(path, bearer_auth.as_deref(), store)
+        })
+        .transpose()?;
     let queue = Queue::open_with_limits(&options.db, options.limits)?;
     let anon = Access::default();
     match queue
@@ -197,6 +210,7 @@ async fn serve_options(
     };
     let auth_controller = AuthController::new(
         bearer_auth,
+        oauth,
         options.max_sessions_per_principal,
         options.max_concurrent_requests_per_principal,
         false,
@@ -261,8 +275,23 @@ fn spawn_sighup_reload(
                 eprintln!("minymaton-server: SIGHUP token reload rejected: {error}");
                 continue;
             }
+            let oauth_service = auth_controller.oauth();
+            let new_oauth = match oauth_service
+                .as_ref()
+                .map(|oauth| oauth.prepare_reload(&new_auth))
+            {
+                Some(Ok(config)) => Some(config),
+                Some(Err(error)) => {
+                    eprintln!("minymaton-server: SIGHUP OAuth config reload rejected: {error}");
+                    continue;
+                }
+                None => None,
+            };
             match auth_controller.reload_sqlite(&queue, new_auth).await {
                 Ok(()) => {
+                    if let (Some(oauth), Some(config)) = (oauth_service, new_oauth) {
+                        oauth.install_reload(config);
+                    }
                     eprintln!("minymaton-server: reloaded bearer tokens");
                 }
                 Err(error) => {
@@ -393,6 +422,7 @@ struct Options {
     batch_bytes: u64,
     /// Optional file of enrolled bearer tokens (`CALLER\tTOKEN[\tCHANNEL]` or `TOKEN`).
     bearer_token_file: Option<PathBuf>,
+    oauth_config: Option<PathBuf>,
     limits: Limits,
     max_sessions_per_principal: usize,
     max_concurrent_requests_per_principal: usize,
@@ -411,6 +441,7 @@ impl Options {
         let mut delivery = None;
         let mut batch_bytes = None;
         let mut bearer_token_file = None;
+        let mut oauth_config = None;
         let mut limits = Limits::default();
         let mut max_sessions_per_principal = MAX_SESSIONS_PER_PRINCIPAL;
         let mut max_concurrent_requests_per_principal = MAX_CONCURRENT_REQUESTS_PER_PRINCIPAL;
@@ -466,6 +497,7 @@ impl Options {
                     batch_bytes = Some(bytes);
                 }
                 "--bearer-token-file" => bearer_token_file = Some(PathBuf::from(value)),
+                "--oauth-config" => oauth_config = Some(PathBuf::from(value)),
                 "--max-retained-events-per-channel" => {
                     let n = value.parse::<u64>().map_err(|error| {
                         format!("--max-retained-events-per-channel {value:?} is invalid: {error}")
@@ -546,6 +578,7 @@ impl Options {
                 || delivery.is_some()
                 || batch_bytes.is_some()
                 || bearer_token_file.is_some()
+                || oauth_config.is_some()
                 || activate_enrollment.is_some()
                 || expected_enrollment_digest.is_some()
             {
@@ -562,6 +595,7 @@ impl Options {
                 || delivery.is_some()
                 || batch_bytes.is_some()
                 || bearer_token_file.is_some()
+                || oauth_config.is_some()
             {
                 return Err(format!(
                     "--activate-enrollment activates enrollment and exits; it takes only --expected-enrollment-digest and --db\n{USAGE}"
@@ -589,6 +623,7 @@ impl Options {
             tool_messages,
             batch_bytes: batch_bytes.unwrap_or(RESULT_LIMIT),
             bearer_token_file,
+            oauth_config,
             limits,
             max_sessions_per_principal,
             max_concurrent_requests_per_principal,

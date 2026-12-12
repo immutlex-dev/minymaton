@@ -1544,7 +1544,7 @@ mod tests {
             .unwrap();
         let handle = subscription["handle"].as_str().unwrap().to_owned();
         let mut activity = queue.active_waits();
-        let auth = AuthController::new(None, 32, 8, false);
+        let auth = AuthController::new(None, None, 32, 8, false);
         let handler = Minymaton::new(
             queue,
             None,
