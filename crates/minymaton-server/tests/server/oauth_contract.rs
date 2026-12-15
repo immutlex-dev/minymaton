@@ -1354,3 +1354,58 @@ async fn oauth_existing_session_cannot_bypass_unenrollment() {
         .expect("old session after unenrollment");
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_dynamic_client_for_mapped_subject_lists_aidevbox_with_full_tools() {
+    let fixture = Fixture::start().await;
+    let alice = fixture.client(&fixture.alice_token).await;
+    alice
+        .call("stream", json!({"action": "create", "name": "aidevbox"}))
+        .await
+        .ok();
+    drop(alice);
+
+    let (client, grant) = fixture.grant().await;
+    let session = fixture
+        .client(grant["access_token"].as_str().unwrap())
+        .await;
+    assert!(
+        session.tool_names().contains(&"purge".to_owned()),
+        "mapped subject on dynamic client must receive full tools: {:?}",
+        session.tool_names()
+    );
+    let listed = session.call("stream", json!({"action": "list"})).await.ok();
+    assert!(
+        listed["streams"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("aidevbox")),
+        "mapped subject on dynamic client must list aidevbox: {listed:#}"
+    );
+    drop(session);
+
+    let refreshed_resp = fixture
+        .refresh(&client, grant["refresh_token"].as_str().unwrap())
+        .await;
+    assert_eq!(refreshed_resp.status(), StatusCode::OK);
+    let refreshed = json_body(refreshed_resp).await;
+    let refreshed_session = fixture
+        .client(refreshed["access_token"].as_str().unwrap())
+        .await;
+    assert!(
+        refreshed_session.tool_names().contains(&"purge".to_owned()),
+        "refreshed dynamic client must keep full tools: {:?}",
+        refreshed_session.tool_names()
+    );
+    let listed_refreshed = refreshed_session
+        .call("stream", json!({"action": "list"}))
+        .await
+        .ok();
+    assert!(
+        listed_refreshed["streams"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("aidevbox")),
+        "refreshed dynamic client must list aidevbox: {listed_refreshed:#}"
+    );
+}
