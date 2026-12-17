@@ -1,0 +1,28 @@
+[Unit]
+Description=Minymaton Glasses Persistent Session Vault
+After=network.target
+
+[Service]
+User=minymaton-private
+Group=minymaton-private
+StateDirectory=minymaton-glasses
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/minymaton-private/minymaton-glasses-vault \
+  --listen 127.0.0.1:18999 \
+  --state-dir /var/lib/minymaton-glasses
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+MemoryMax=64M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

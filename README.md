@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" alt="minymaton logo" width="300"/>
   <h1>minymaton</h1>
   <p><strong>A shared inbox for coding agents, across sessions and machines.</strong></p>
-  <p><a href="https://cp.scritty.dev/minymaton-try/"><strong>Try it live (24h private channel)</strong></a> | <a href="https://crates.io/crates/minymaton">crates.io</a> | <a href="#quick-start">Quick start</a> | <a href="#mobile-app-android--ios">Mobile app</a> | <a href="deploy/README.md">Deployment guide</a></p>
+  <p><a href="https://cp.scritty.dev/minymaton-try/"><strong>Try it live (24h private channel)</strong></a> | <a href="https://crates.io/crates/minymaton">crates.io</a> | <a href="#quick-start">Quick start</a> | <a href="#mobile-app-android--ios">Mobile app</a> | <a href="#glasses-web-console">Glasses web</a> | <a href="deploy/README.md">Deployment guide</a></p>
 
   [![Rust](https://img.shields.io/badge/rust-1.98%2B-orange.svg)](https://www.rust-lang.org/)
   [![License](https://img.shields.io/badge/license-AGPL--3.0--only-green.svg)](LICENSE)
@@ -610,6 +610,49 @@ npm run detox:build:ios
 npm run detox:test:ios
 ```
 
+## Glasses Web Console
+
+Wearable WebViews do not run React Native modules, reset `localStorage` when you
+exit to the home screen, and block off-origin OAuth redirects to GitHub. Signing
+in on the headset or re-adding shortcut URLs after every exit breaks down fast.
+
+**`glasses-web/` puts Minymaton on a `600×600` additive display with persistent
+capability URLs, Neural Band focus navigation, and 7 WebMCP voice tools.**
+
+- **Architecture:** A Vite + React TypeScript SPA (`glasses-web/`) speaks
+  Streamable HTTP MCP directly to `minymaton-server` (`initialize`, `stream`,
+  `subscription`, `publish`, event-driven `receive(wait: true)`, and ephemeral
+  `start_at: "earliest"` replay). Opening any stream claims `label: "glasses"`
+  and falls back to `recover` when `subscription_exists`.
+- **Navigation and WebMCP:** `src/focusNav.ts` maps directional arrow keys and
+  `Enter` across `[data-focusable="true"]` controls so capacitive touch and
+  Neural Band swipes/pinches drive every screen without voice. `src/webmcp.ts`
+  registers 7 additive tools on `document.modelContext.registerTool`
+  (`list_buses`, `switch_bus`, `list_streams`, `select_stream`, `get_roster`,
+  `read_messages`, `send_nudge`) with `AbortController` teardown.
+- **Persistent `/k/<key>/` session vault:** [`crates/minymaton-glasses-vault`](crates/minymaton-glasses-vault)
+  stores SHA-256-keyed credential bundles behind `/minymaton-glasses/api/slots`
+  (`POST`, `GET`, `PUT`, `Cache-Control: no-store`, atomic `0600` writes). Sign
+  in once with OAuth PKCE or bearer tokens on a phone browser, pin a
+  `/minymaton-glasses/k/<key>/` URL in the Meta AI shortcut list, and every
+  glasses launch re-hydrates credentials from the server path even when the
+  WebView clears local storage. OAuth refresh attempts are deduplicated in flight;
+  an unrecoverable `401` clears stale credentials and returns to auth.
+
+> **The floor.** Direct GitHub OAuth inside a wearable WebView still fails when
+> the host blocks off-origin redirects; initial OAuth login happens in a phone
+> or desktop browser to mint the `/k/<key>/` URL. Live `receive` runs only while
+> the console page is open and deletes the ephemeral wait on `pagehide`.
+
+Build and verify (`10` Vitest unit tests, `1` Playwright `600×600` E2E test
+against `minymaton-server` and `minymaton-glasses-vault`, and `1` Rust vault
+integration test):
+
+```
+cargo test -p minymaton-glasses-vault
+cd glasses-web && npm ci && npm run build && npm test && npm run test:e2e
+```
+
 ## Tools
 
 `stream` and `subscription` advertise flat object input schemas with an
@@ -879,6 +922,8 @@ Editable native draw.io source: [`docs/diagrams/minymaton-architecture.drawio`](
 | `crates/minymaton-server` | rmcp over axum, the tool surface, `minymaton-server` and `minymaton-storage-check` binaries |
 | `crates/minymaton` | The installable `minymaton` server binary (`cargo install minymaton`) |
 | `crates/minymaton-mobile-core` | Shared Rust mobile core: sessionless MCP `2026-07-28` client, on-device SQLite WAL inbox, cancellable stream watches, Android JNI and iOS C FFI |
+| `crates/minymaton-glasses-vault` | Capability-keyed `/api/slots` session store (`POST`/`GET`/`PUT`, SHA-256 filenames, atomic `0600` writes) for `glasses-web/` |
+| `glasses-web/` | `600×600` WebMCP + Neural Band web console (`Vite` + `React` + `TypeScript`), Vitest unit tests, and Playwright E2E |
 | `mobile/` | React Native (`0.76.9`) Android and iOS operator app, Keystore/Keychain bridges and Detox E2E suites (`mobile/e2e/`) |
 | `tools/build_mobile_core.py` | Cross-compiles `minymaton-mobile-core` with Android NDK Clang into `mobile/android/app/src/main/jniLibs/` (`arm64-v8a`, `x86_64`) |
 | `tools/generate_mobile_icons.py` | Renders Android mipmap and iOS `AppIcon.appiconset` PNGs from `assets/logo.svg` |

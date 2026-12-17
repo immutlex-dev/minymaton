@@ -7,3 +7,7 @@
 /deploy/azure/.pytest_cache/
 __pycache__/
 *.egg-info/
+/glasses-web/node_modules/
+/glasses-web/dist/
+/glasses-web/test-results/
+/glasses-web/playwright-report/
