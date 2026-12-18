@@ -1025,7 +1025,7 @@ export function App(): React.ReactElement {
               </div>
             )}
             {messages.map((msg) => (
-              <article key={msg.message_id} className="msg-card">
+              <article key={msg.message_id} className="msg-card" tabIndex={0} data-focusable="true">
                 <div className="msg-meta">
                   <span className="msg-sender">
                     #{msg.sequence} @{msg.sender || msg.publisher || 'agent'}

@@ -37,10 +37,10 @@ body,
   max-width: 680px;
   height: 100dvh;
   margin: 0 auto;
-  padding: 12px;
+  padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   background: var(--bg);
   overflow: hidden;
 }
@@ -49,8 +49,8 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
+  gap: 6px;
+  padding: 6px 8px;
   background: var(--panel);
   border: 1px solid var(--border);
   border-top: 2px solid var(--accent);
@@ -112,13 +112,21 @@ body,
 }
 
 .scroll-area {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  scroll-padding-block: 8px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding-right: 2px;
+}
+
+.scroll-area > * {
+  flex-shrink: 0;
 }
 
 .card {
@@ -145,10 +153,10 @@ body,
   color: var(--ink);
   border: 1px solid var(--border);
   border-radius: 8px;
-  min-height: 40px;
-  padding: 6px 12px;
+  min-height: 34px;
+  padding: 5px 10px;
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
   cursor: pointer;
   text-align: left;
@@ -190,14 +198,14 @@ body,
 
 .input {
   width: 100%;
-  min-height: 40px;
+  min-height: 34px;
   background: #0b0e14;
   color: var(--ink);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 8px 10px;
+  padding: 6px 8px;
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: 12px;
 }
 
 [data-focusable="true"]:focus {
@@ -237,6 +245,8 @@ body,
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex-shrink: 0;
+  scroll-margin: 8px;
 }
 
 .msg-meta {

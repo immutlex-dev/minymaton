@@ -95,12 +95,44 @@ export function installFocusNavigation(root: HTMLElement): () => void {
     else if (event.key === 'ArrowLeft') direction = 'left';
 
     if (direction) {
+      if ((direction === 'down' || direction === 'up') && active) {
+        const scroller = active.closest<HTMLElement>('.scroll-area');
+        if (scroller && scroller.scrollHeight > scroller.clientHeight + 2) {
+          const sRect = scroller.getBoundingClientRect();
+          const aRect = active.getBoundingClientRect();
+          const step = Math.max(120, Math.floor(scroller.clientHeight * 0.65));
+          if (direction === 'down' && aRect.bottom > sRect.bottom + 4) {
+            event.preventDefault();
+            scroller.scrollBy({ top: Math.min(step, aRect.bottom - sRect.bottom + 8) });
+            return;
+          }
+          if (direction === 'up' && aRect.top < sRect.top - 4) {
+            event.preventDefault();
+            scroller.scrollBy({ top: -Math.min(step, sRect.top - aRect.top + 8) });
+            return;
+          }
+        }
+      }
       const items = visibleFocusables(root);
       const next = moveDirectional(items, active, direction);
       if (next) {
         event.preventDefault();
-        next.focus();
-        next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        next.focus({ preventScroll: true });
+        const scroller = next.closest<HTMLElement>('.scroll-area');
+        if (scroller) {
+          const sRect = scroller.getBoundingClientRect();
+          const nRect = next.getBoundingClientRect();
+          if (nRect.height > scroller.clientHeight && (direction === 'down' || direction === 'up')) {
+            next.scrollIntoView({
+              block: direction === 'down' ? 'start' : 'end',
+              inline: 'nearest',
+            });
+          } else if (nRect.bottom > sRect.bottom || nRect.top < sRect.top) {
+            next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          }
+        } else {
+          next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
       }
       return;
     }

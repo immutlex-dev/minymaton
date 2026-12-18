@@ -262,6 +262,30 @@ test('600x600 persistent slot survives cleared storage + Neural Band + WebMCP', 
       'send_nudge',
     ]);
     await expect(page.getByText('hello from webmcp')).toBeVisible();
+
+    // Verify long/many messages scroll cleanly via Neural Band (ArrowDown) on 600x600.
+    await page.evaluate(async () => {
+      const tools = (
+        window as unknown as {
+          __webMcpTools: Map<string, { execute: (args: Record<string, unknown>) => Promise<unknown> }>;
+        }
+      ).__webMcpTools;
+      for (let i = 1; i <= 8; i += 1) {
+        const lines = Array.from({ length: i === 8 ? 16 : 3 }, (_, l) => `m${i}-line-${l + 1}`).join('\n');
+        await tools.get('send_nudge')!.execute({ kind: 'custom', text: lines });
+      }
+    });
+    await expect(page.getByText('m8-line-1')).toBeVisible();
+    const scroller = page.locator('main[aria-label="Messages"]');
+    const dims = await scroller.evaluate((el) => ({ sh: el.scrollHeight, ch: el.clientHeight }));
+    expect(dims.sh).toBeGreaterThan(dims.ch + 100);
+    await page.getByRole('button', { name: 'SEND' }).focus();
+    for (let i = 0; i < 12; i += 1) {
+      await page.keyboard.press('ArrowDown');
+    }
+    const scrollTopAfterArrows = await scroller.evaluate((el) => el.scrollTop);
+    expect(scrollTopAfterArrows).toBeGreaterThan(0);
+
     await glassesContext.close();
   } finally {
     await fixture.close();
