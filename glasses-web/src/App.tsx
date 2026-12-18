@@ -639,6 +639,28 @@ export function App(): React.ReactElement {
           </span>
         </div>
         <div className="brand-group">
+          {view === 'console' && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                aria-label="Scroll up"
+                data-focusable="true"
+                onClick={() => window.scrollBy({ top: -Math.max(140, Math.floor(window.innerHeight * 0.65)) })}
+              >
+                ▲
+              </button>
+              <button
+                type="button"
+                className="btn"
+                aria-label="Scroll down"
+                data-focusable="true"
+                onClick={() => window.scrollBy({ top: Math.max(140, Math.floor(window.innerHeight * 0.65)) })}
+              >
+                ▼
+              </button>
+            </>
+          )}
           {view === 'console' && subscription && (
             <span className={`pill ${watchState === 'waiting' ? 'pill-go' : 'pill-warn'}`}>
               @{subscription.label} · {watchState === 'waiting' ? 'WAIT' : 'IDLE'}

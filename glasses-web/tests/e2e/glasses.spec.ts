@@ -263,7 +263,7 @@ test('600x600 persistent slot survives cleared storage + Neural Band + WebMCP', 
     ]);
     await expect(page.getByText('hello from webmcp')).toBeVisible();
 
-    // Verify long/many messages scroll cleanly via Neural Band (ArrowDown) on 600x600.
+    // Verify long/many messages scroll via natural document scroll (▲/▼ + ArrowDown), including at 380x380 DPR-scaled CSS size.
     await page.evaluate(async () => {
       const tools = (
         window as unknown as {
@@ -276,15 +276,24 @@ test('600x600 persistent slot survives cleared storage + Neural Band + WebMCP', 
       }
     });
     await expect(page.getByText('m8-line-1')).toBeVisible();
-    const scroller = page.locator('main[aria-label="Messages"]');
-    const dims = await scroller.evaluate((el) => ({ sh: el.scrollHeight, ch: el.clientHeight }));
-    expect(dims.sh).toBeGreaterThan(dims.ch + 100);
+    await page.setViewportSize({ width: 380, height: 380 });
+    const docOverflow = await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight);
+    expect(docOverflow).toBeGreaterThan(200);
+
+    await page.getByRole('button', { name: 'Scroll down' }).click();
+    const scrollYAfterBtn = await page.evaluate(() => window.scrollY);
+    expect(scrollYAfterBtn).toBeGreaterThan(100);
+
+    await page.getByRole('button', { name: 'Scroll up' }).click();
+    const scrollYAfterUp = await page.evaluate(() => window.scrollY);
+    expect(scrollYAfterUp).toBeLessThan(scrollYAfterBtn);
+
     await page.getByRole('button', { name: 'SEND' }).focus();
     for (let i = 0; i < 12; i += 1) {
       await page.keyboard.press('ArrowDown');
     }
-    const scrollTopAfterArrows = await scroller.evaluate((el) => el.scrollTop);
-    expect(scrollTopAfterArrows).toBeGreaterThan(0);
+    const scrollYAfterArrows = await page.evaluate(() => window.scrollY);
+    expect(scrollYAfterArrows).toBeGreaterThan(0);
 
     await glassesContext.close();
   } finally {

@@ -95,43 +95,41 @@ export function installFocusNavigation(root: HTMLElement): () => void {
     else if (event.key === 'ArrowLeft') direction = 'left';
 
     if (direction) {
-      if ((direction === 'down' || direction === 'up') && active) {
-        const scroller = active.closest<HTMLElement>('.scroll-area');
-        if (scroller && scroller.scrollHeight > scroller.clientHeight + 2) {
-          const sRect = scroller.getBoundingClientRect();
-          const aRect = active.getBoundingClientRect();
-          const step = Math.max(120, Math.floor(scroller.clientHeight * 0.65));
-          if (direction === 'down' && aRect.bottom > sRect.bottom + 4) {
-            event.preventDefault();
-            scroller.scrollBy({ top: Math.min(step, aRect.bottom - sRect.bottom + 8) });
-            return;
-          }
-          if (direction === 'up' && aRect.top < sRect.top - 4) {
-            event.preventDefault();
-            scroller.scrollBy({ top: -Math.min(step, sRect.top - aRect.top + 8) });
-            return;
-          }
+      const topbar = root.querySelector<HTMLElement>('.topbar');
+      const vTop = topbar ? Math.ceil(topbar.getBoundingClientRect().bottom) + 4 : 8;
+      const vBottom = window.innerHeight - 6;
+      const vHeight = Math.max(120, vBottom - vTop);
+      const step = Math.max(100, Math.floor(vHeight * 0.65));
+
+      if ((direction === 'down' || direction === 'up') && active && active.closest('.scroll-area')) {
+        const aRect = active.getBoundingClientRect();
+        if (direction === 'down' && aRect.bottom > vBottom + 4) {
+          event.preventDefault();
+          window.scrollBy({ top: Math.min(step, aRect.bottom - vBottom + 10) });
+          return;
+        }
+        if (direction === 'up' && aRect.top < vTop - 4) {
+          event.preventDefault();
+          window.scrollBy({ top: -Math.min(step, vTop - aRect.top + 10) });
+          return;
         }
       }
+
       const items = visibleFocusables(root);
       const next = moveDirectional(items, active, direction);
       if (next) {
         event.preventDefault();
         next.focus({ preventScroll: true });
-        const scroller = next.closest<HTMLElement>('.scroll-area');
-        if (scroller) {
-          const sRect = scroller.getBoundingClientRect();
-          const nRect = next.getBoundingClientRect();
-          if (nRect.height > scroller.clientHeight && (direction === 'down' || direction === 'up')) {
-            next.scrollIntoView({
-              block: direction === 'down' ? 'start' : 'end',
-              inline: 'nearest',
-            });
-          } else if (nRect.bottom > sRect.bottom || nRect.top < sRect.top) {
-            next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const nRect = next.getBoundingClientRect();
+        if (nRect.height > vHeight && (direction === 'down' || direction === 'up')) {
+          const delta = direction === 'down' ? nRect.top - vTop : nRect.bottom - vBottom;
+          if (Math.abs(delta) > 4) {
+            window.scrollBy({ top: delta });
           }
-        } else {
-          next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        } else if (nRect.bottom > vBottom) {
+          window.scrollBy({ top: nRect.bottom - vBottom + 8 });
+        } else if (nRect.top < vTop) {
+          window.scrollBy({ top: nRect.top - vTop - 8 });
         }
       }
       return;
