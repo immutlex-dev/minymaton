@@ -450,35 +450,76 @@ export class MinymatonMcpClient {
     return this.callTool<PublishResult>('publish', args, { signal: options.signal });
   }
 
-  async replayRecent(
+  async syncStreamHistory(
     stream: string,
-    maxMessages = 30,
-    signal?: AbortSignal,
+    options: { maxRetained?: number; signal?: AbortSignal } = {},
   ): Promise<BusMessage[]> {
-    const temp = await this.createSubscription(stream, { startAt: 'earliest', signal });
-    const collected: BusMessage[] = [];
+    const maxRetained = options.maxRetained ?? 2000;
+    const temp = await this.createSubscription(stream, {
+      startAt: 'earliest',
+      signal: options.signal,
+    });
+    const byId = new Map<string, BusMessage>();
     let pendingAck: string | undefined;
     try {
-      while (collected.length < maxMessages) {
+      while (!options.signal?.aborted) {
         const batch = await this.receive(temp.handle, {
           wait: false,
-          maxEvents: 20,
-          maxBytes: 65536,
+          maxEvents: 100,
+          maxBytes: 262144,
           ack: pendingAck,
-          signal,
+          signal: options.signal,
         });
         pendingAck = batch.ack_after_handling;
         if (batch.events && batch.events.length > 0) {
-          collected.push(...batch.events);
+          for (const ev of batch.events) {
+            byId.set(ev.message_id, ev);
+          }
         }
-        if (!batch.has_more) break;
+        if (!batch.has_more || byId.size >= maxRetained) break;
       }
       if (pendingAck) {
-        await this.receive(temp.handle, { maxEvents: 0, ack: pendingAck, signal });
+        await this.receive(temp.handle, {
+          maxEvents: 0,
+          ack: pendingAck,
+          signal: options.signal,
+        });
       }
     } finally {
       await this.deleteSubscription(stream, temp.label, { keepalive: true }).catch(() => {});
     }
-    return collected.slice(-maxMessages);
+    return sortMessagesDesc(Array.from(byId.values()));
   }
+
+  async replayRecent(
+    stream: string,
+    maxMessages = 25,
+    signal?: AbortSignal,
+  ): Promise<BusMessage[]> {
+    const all = await this.syncStreamHistory(stream, { signal });
+    return all.slice(0, maxMessages);
+  }
+}
+
+export function sortMessagesDesc(items: BusMessage[]): BusMessage[] {
+  const byId = new Map<string, BusMessage>();
+  for (const item of items) {
+    byId.set(item.message_id, item);
+  }
+  return Array.from(byId.values()).sort((a, b) => b.sequence - a.sequence);
+}
+
+export function paginateMessages(
+  sortedDesc: BusMessage[],
+  before?: number | null,
+  limit = 25,
+): { items: BusMessage[]; nextBefore: number | null } {
+  const filtered =
+    before !== null && before !== undefined
+      ? sortedDesc.filter((m) => m.sequence < before)
+      : sortedDesc;
+  const items = filtered.slice(0, limit);
+  const hasOlder = filtered.length > items.length;
+  const nextBefore = hasOlder && items.length > 0 ? items[items.length - 1].sequence : null;
+  return { items, nextBefore };
 }

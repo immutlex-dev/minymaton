@@ -22,7 +22,9 @@ import {
   MinymatonMcpClient,
   NudgeKind,
   nudgeText,
+  paginateMessages,
   RosterEntry,
+  sortMessagesDesc,
 } from './mcpClient';
 import { completeOAuthCallback, OAuthRefreshError, refreshOAuthCredentials, startOAuthFlow } from './oauth';
 import { registerWebMcpTools, WebMcpActions } from './webmcp';
@@ -61,6 +63,7 @@ export function App(): React.ReactElement {
   const [showRoster, setShowRoster] = useState(false);
   const [recipient, setRecipient] = useState<string>('');
   const [messages, setMessages] = useState<BusMessage[]>([]);
+  const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [composeText, setComposeText] = useState('');
 
   const [tokenDraft, setTokenDraft] = useState('');
@@ -78,6 +81,7 @@ export function App(): React.ReactElement {
   activeStreamRef.current = activeStream;
   const subRef = useRef<{ label: string; handle: string } | null>(null);
   subRef.current = subscription;
+  const historyRef = useRef<BusMessage[]>([]);
   const messagesRef = useRef<BusMessage[]>([]);
   messagesRef.current = messages;
   const rosterRef = useRef<RosterEntry[]>([]);
@@ -211,13 +215,30 @@ export function App(): React.ReactElement {
 
   const appendEvents = useCallback((incoming: BusMessage[]) => {
     if (incoming.length === 0) return;
+    historyRef.current = sortMessagesDesc([...incoming, ...historyRef.current]);
     setMessages((prev) => {
       const seen = new Set(prev.map((m) => m.message_id));
       const fresh = incoming.filter((m) => !seen.has(m.message_id));
       if (fresh.length === 0) return prev;
-      return [...fresh.reverse(), ...prev].slice(0, 60);
+      return sortMessagesDesc([...fresh, ...prev]);
     });
   }, []);
+
+  const applySyncedHistory = useCallback((allDesc: BusMessage[]) => {
+    historyRef.current = allDesc;
+    const page = paginateMessages(allDesc, null, 25);
+    setMessages(page.items);
+    setNextBefore(page.nextBefore);
+  }, []);
+
+  const loadOlderMessages = useCallback(() => {
+    if (nextBefore === null) return;
+    const page = paginateMessages(historyRef.current, nextBefore, 25);
+    if (page.items.length > 0) {
+      setMessages((prev) => sortMessagesDesc([...prev, ...page.items]));
+    }
+    setNextBefore(page.nextBefore);
+  }, [nextBefore]);
 
   const loadStreams = useCallback(async (after?: string | null): Promise<string[]> => {
     setBusy(true);
@@ -385,21 +406,24 @@ export function App(): React.ReactElement {
       setError(null);
       setActiveStream(streamName);
       activeStreamRef.current = streamName;
+      historyRef.current = [];
       setMessages([]);
+      setNextBefore(null);
       setRoster([]);
       setRecipient('');
       setShowRoster(false);
       setView('console');
+      window.scrollTo({ top: 0 });
       try {
         const sub = await clientRef.current.joinSubscription(streamName, 'glasses', { startAt: 'latest' });
-        const [rosterRes, recent] = await Promise.all([
+        const [rosterRes, allDesc] = await Promise.all([
           clientRef.current.listRoster(streamName),
-          clientRef.current.replayRecent(streamName, 25).catch(() => [] as BusMessage[]),
+          clientRef.current.syncStreamHistory(streamName).catch(() => [] as BusMessage[]),
         ]);
         setRoster(rosterRes.subscriptions);
         setSubscription({ label: sub.label, handle: sub.handle });
         subRef.current = { label: sub.label, handle: sub.handle };
-        appendEvents(recent);
+        applySyncedHistory(allDesc);
         void startWatchLoop(streamName, { label: sub.label, handle: sub.handle });
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -407,7 +431,7 @@ export function App(): React.ReactElement {
         setBusy(false);
       }
     },
-    [appendEvents, startWatchLoop, stopLiveConsole],
+    [applySyncedHistory, startWatchLoop, stopLiveConsole],
   );
 
   const refreshRoster = useCallback(
@@ -944,8 +968,8 @@ export function App(): React.ReactElement {
                 void (async () => {
                   setWatchState('replaying');
                   try {
-                    const recent = await clientRef.current.replayRecent(activeStream, 30);
-                    appendEvents(recent);
+                    const allDesc = await clientRef.current.syncStreamHistory(activeStream);
+                    applySyncedHistory(allDesc);
                     if (subRef.current && !watchAbortRef.current) {
                       void startWatchLoop(activeStream, subRef.current);
                     }
@@ -1058,6 +1082,27 @@ export function App(): React.ReactElement {
                 <p className="msg-body">{messageText(msg.payload)}</p>
               </article>
             ))}
+            {nextBefore !== null && (
+              <button
+                type="button"
+                className="btn btn-primary btn-block"
+                data-focusable="true"
+                onClick={loadOlderMessages}
+              >
+                <span>Load older (before #{nextBefore})</span>
+                <span>↓</span>
+              </button>
+            )}
+            {messages.length > 0 && (
+              <button
+                type="button"
+                className="btn"
+                data-focusable="true"
+                onClick={() => window.scrollTo({ top: 0 })}
+              >
+                ↑ Top
+              </button>
+            )}
           </main>
         </>
       )}

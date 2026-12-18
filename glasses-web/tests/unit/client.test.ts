@@ -15,7 +15,9 @@ import {
   messageText,
   MinymatonMcpClient,
   nudgeText,
+  paginateMessages,
   parseSseJsonRpc,
+  sortMessagesDesc,
 } from '../../src/mcpClient';
 import { OAuthRefreshError, pkceS256Challenge, refreshOAuthCredentials } from '../../src/oauth';
 import { registerWebMcpTools, WebMcpActions } from '../../src/webmcp';
@@ -115,6 +117,56 @@ describe('mcpClient helpers', () => {
     const res = await client.joinSubscription('aiworkcell', 'glasses');
     expect(res.label).toBe('glasses');
     expect(calls.map((c) => c.args.action)).toEqual(['create', 'recover']);
+  });
+
+  it('syncs full history across has_more batches and paginates with before/nextBefore cursors', async () => {
+    const client = new MinymatonMcpClient('https://mcp.example.test/minymaton/mcp', () => 'tok');
+    const makeEv = (seq: number) => ({
+      message_id: `msg_${seq}`,
+      sequence: seq,
+      published_at: '2026-12-18T12:00:00Z',
+      payload: { text: `m${seq}` },
+    });
+    vi.spyOn(client, 'createSubscription').mockResolvedValue({
+      status: 'created',
+      handle: 'sub_hist',
+      stream: 'agents',
+      label: 'tmp-1',
+    });
+    vi.spyOn(client, 'deleteSubscription').mockResolvedValue({ status: 'deleted' });
+    const receiveSpy = vi
+      .spyOn(client, 'receive')
+      .mockResolvedValueOnce({
+        status: 'events',
+        ack_after_handling: 'bat_1',
+        events: Array.from({ length: 30 }, (_, i) => makeEv(i + 1)),
+        has_more: true,
+      })
+      .mockResolvedValueOnce({
+        status: 'events',
+        ack_after_handling: 'bat_2',
+        events: Array.from({ length: 10 }, (_, i) => makeEv(31 + i)),
+        has_more: false,
+      })
+      .mockResolvedValueOnce({ status: 'empty' });
+
+    const allDesc = await client.syncStreamHistory('agents');
+    expect(receiveSpy).toHaveBeenCalledTimes(3); // 2 batches + final ACK
+    expect(allDesc).toHaveLength(40);
+    expect(allDesc[0].sequence).toBe(40);
+    expect(allDesc[39].sequence).toBe(1);
+
+    const p1 = paginateMessages(sortMessagesDesc(allDesc), null, 25);
+    expect(p1.items).toHaveLength(25);
+    expect(p1.items[0].sequence).toBe(40);
+    expect(p1.items[24].sequence).toBe(16);
+    expect(p1.nextBefore).toBe(16);
+
+    const p2 = paginateMessages(allDesc, p1.nextBefore, 25);
+    expect(p2.items).toHaveLength(15);
+    expect(p2.items[0].sequence).toBe(15);
+    expect(p2.items[14].sequence).toBe(1);
+    expect(p2.nextBefore).toBeNull();
   });
 });
 

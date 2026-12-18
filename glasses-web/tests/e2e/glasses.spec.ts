@@ -263,19 +263,24 @@ test('600x600 persistent slot survives cleared storage + Neural Band + WebMCP', 
     ]);
     await expect(page.getByText('hello from webmcp')).toBeVisible();
 
-    // Verify long/many messages scroll via natural document scroll (▲/▼ + ArrowDown), including at 380x380 DPR-scaled CSS size.
+    // Publish 28 messages so cursor pagination kicks in (25 per page), then test Replay + Load older + fixed topbar scroll down/up.
     await page.evaluate(async () => {
       const tools = (
         window as unknown as {
           __webMcpTools: Map<string, { execute: (args: Record<string, unknown>) => Promise<unknown> }>;
         }
       ).__webMcpTools;
-      for (let i = 1; i <= 8; i += 1) {
-        const lines = Array.from({ length: i === 8 ? 16 : 3 }, (_, l) => `m${i}-line-${l + 1}`).join('\n');
-        await tools.get('send_nudge')!.execute({ kind: 'custom', text: lines });
+      for (let i = 1; i <= 28; i += 1) {
+        const text = i === 28 ? Array.from({ length: 14 }, (_, l) => `hist-28-line-${l + 1}`).join('\n') : `hist-msg-${i}`;
+        await tools.get('send_nudge')!.execute({ kind: 'custom', text });
       }
     });
-    await expect(page.getByText('m8-line-1')).toBeVisible();
+    await page.getByRole('button', { name: 'Replay' }).click();
+    await expect(page.getByText('hist-28-line-1')).toBeVisible();
+    const loadOlderBtn = page.getByRole('button', { name: /Load older \(before #/i });
+    await expect(loadOlderBtn).toBeVisible();
+    await expect(page.getByText('hist-msg-1', { exact: true })).toHaveCount(0);
+
     await page.setViewportSize({ width: 380, height: 380 });
     const docOverflow = await page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight);
     expect(docOverflow).toBeGreaterThan(200);
@@ -284,16 +289,26 @@ test('600x600 persistent slot survives cleared storage + Neural Band + WebMCP', 
     const scrollYAfterBtn = await page.evaluate(() => window.scrollY);
     expect(scrollYAfterBtn).toBeGreaterThan(100);
 
+    // Fixed topbar must remain pinned on screen (never scrolled up off view).
+    const topbarTop = await page.locator('.topbar').evaluate((el) => el.getBoundingClientRect().top);
+    expect(topbarTop).toBeGreaterThanOrEqual(0);
+    expect(topbarTop).toBeLessThanOrEqual(12);
+
+    // Scroll back up to top using ▲ button.
     await page.getByRole('button', { name: 'Scroll up' }).click();
     const scrollYAfterUp = await page.evaluate(() => window.scrollY);
     expect(scrollYAfterUp).toBeLessThan(scrollYAfterBtn);
 
+    // Neural Band ArrowDown scrolls into messages and Load older brings in older cursor page.
     await page.getByRole('button', { name: 'SEND' }).focus();
     for (let i = 0; i < 12; i += 1) {
       await page.keyboard.press('ArrowDown');
     }
-    const scrollYAfterArrows = await page.evaluate(() => window.scrollY);
-    expect(scrollYAfterArrows).toBeGreaterThan(0);
+    expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+
+    await loadOlderBtn.click();
+    await expect(page.getByText('hist-msg-1', { exact: true })).toBeVisible();
+    await expect(loadOlderBtn).toHaveCount(0);
 
     await glassesContext.close();
   } finally {

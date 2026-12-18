@@ -19,44 +19,45 @@
 }
 
 html,
-body,
-#root {
+body {
   margin: 0;
   padding: 0;
   width: 100%;
-  min-height: 100%;
   background: var(--bg);
   color: var(--ink);
   font-family: var(--sans);
   font-size: 15px;
   line-height: 1.35;
-  overflow-x: hidden;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
+  overflow-wrap: anywhere;
 }
 
 .shell {
   width: 100%;
   max-width: 680px;
-  min-height: 100dvh;
   margin: 0 auto;
-  padding: 8px 8px 24px;
+  padding: 58px 8px 28px;
   display: flex;
   flex-direction: column;
   gap: 6px;
   background: var(--bg);
+  overflow-x: clip;
 }
 
 .topbar {
-  position: sticky;
-  top: 0;
-  z-index: 20;
+  position: fixed;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: calc(100% - 16px);
+  max-width: 664px;
+  z-index: 40;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
-  padding: 6px 8px;
+  padding: 5px 8px;
+  min-height: 44px;
   background: var(--panel);
   border: 1px solid var(--border);
   border-top: 2px solid var(--accent);
