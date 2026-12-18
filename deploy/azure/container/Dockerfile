@@ -8,7 +8,7 @@
 #   qemu-x86_64 user-mode emulation.
 FROM --platform=$BUILDPLATFORM docker.io/library/debian:bookworm-slim AS builder
 
-ARG MINYMATON_VERSION=0.1.6
+ARG MINYMATON_VERSION=0.1.7
 ARG MINYMATON_GIT_URL=""
 ARG MINYMATON_GIT_REV=""
 ARG LITESTREAM_VERSION=0.5.18

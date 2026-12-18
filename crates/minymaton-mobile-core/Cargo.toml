@@ -16,7 +16,7 @@ publish = false
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-minymaton-core = { path = "../minymaton-core", version = "0.1.6" }
+minymaton-core = { path = "../minymaton-core", version = "0.1.7" }
 bytes = "1"
 getrandom = "0.3"
 http = "1"

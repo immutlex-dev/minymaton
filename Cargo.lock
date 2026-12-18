@@ -1289,7 +1289,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "minymaton"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "minymaton-server",
  "tokio",
@@ -1297,7 +1297,7 @@ dependencies = [
 
 [[package]]
 name = "minymaton-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "minymaton-glasses-vault"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "minymaton-mobile-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "bytes",
  "getrandom 0.3.4",
@@ -1356,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "minymaton-server"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "axum",
  "base64 0.22.1",

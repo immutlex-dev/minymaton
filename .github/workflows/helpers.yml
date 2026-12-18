@@ -6,7 +6,7 @@ on:
       version:
         description: Published minymaton-server version
         required: true
-        default: "0.1.6"
+        default: "0.1.7"
         type: string
 
 permissions:

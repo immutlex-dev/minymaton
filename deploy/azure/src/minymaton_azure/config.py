@@ -201,7 +201,7 @@ def build_config(
     location: str | None = None,
     cpu: float = 0.25,
     memory: str = "0.5Gi",
-    minymaton_version: str = "0.1.6",
+    minymaton_version: str = "0.1.7",
     minymaton_git_url: str | None = None,
     minymaton_git_rev: str | None = None,
     state_dir: Path | None = None,
