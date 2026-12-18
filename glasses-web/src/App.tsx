@@ -64,6 +64,8 @@ export function App(): React.ReactElement {
   const [recipient, setRecipient] = useState<string>('');
   const [messages, setMessages] = useState<BusMessage[]>([]);
   const [nextBefore, setNextBefore] = useState<number | null>(null);
+  const [syncingHistory, setSyncingHistory] = useState(false);
+  const [syncedCount, setSyncedCount] = useState(0);
   const [composeText, setComposeText] = useState('');
 
   const [tokenDraft, setTokenDraft] = useState('');
@@ -88,6 +90,8 @@ export function App(): React.ReactElement {
   rosterRef.current = roster;
 
   const watchAbortRef = useRef<AbortController | null>(null);
+  const historyAbortRef = useRef<AbortController | null>(null);
+  const loadedPagesRef = useRef(1);
   const pendingAckRef = useRef<string | undefined>(undefined);
 
   const buses = useMemo(() => allBuses(stored), [stored]);
@@ -192,6 +196,10 @@ export function App(): React.ReactElement {
     (keepaliveDelete = false) => {
       watchAbortRef.current?.abort();
       watchAbortRef.current = null;
+      historyAbortRef.current?.abort();
+      historyAbortRef.current = null;
+      setSyncingHistory(false);
+      setSyncedCount(0);
       pendingAckRef.current = undefined;
       setWatchState('idle');
       const currentSub = subRef.current;
@@ -225,16 +233,50 @@ export function App(): React.ReactElement {
   }, []);
 
   const applySyncedHistory = useCallback((allDesc: BusMessage[]) => {
-    historyRef.current = allDesc;
-    const page = paginateMessages(allDesc, null, 25);
+    const merged = sortMessagesDesc([...historyRef.current, ...allDesc]).slice(0, 500);
+    historyRef.current = merged;
+    const page = paginateMessages(merged, null, loadedPagesRef.current * 25);
     setMessages(page.items);
     setNextBefore(page.nextBefore);
   }, []);
+
+  const startHistorySync = useCallback(
+    (streamName: string) => {
+      historyAbortRef.current?.abort();
+      const ac = new AbortController();
+      historyAbortRef.current = ac;
+      setSyncingHistory(true);
+      setSyncedCount(0);
+      void clientRef.current
+        .syncStreamHistory(streamName, {
+          signal: ac.signal,
+          onBatch: (batchDesc, _hasMore, totalSeen) => {
+            if (ac.signal.aborted || activeStreamRef.current !== streamName) return;
+            setSyncedCount(totalSeen);
+            applySyncedHistory(batchDesc);
+          },
+        })
+        .then((finalDesc) => {
+          if (!ac.signal.aborted && activeStreamRef.current === streamName) {
+            applySyncedHistory(finalDesc);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (historyAbortRef.current === ac) {
+            historyAbortRef.current = null;
+            setSyncingHistory(false);
+          }
+        });
+    },
+    [applySyncedHistory],
+  );
 
   const loadOlderMessages = useCallback(() => {
     if (nextBefore === null) return;
     const page = paginateMessages(historyRef.current, nextBefore, 25);
     if (page.items.length > 0) {
+      loadedPagesRef.current += 1;
       setMessages((prev) => sortMessagesDesc([...prev, ...page.items]));
     }
     setNextBefore(page.nextBefore);
@@ -407,6 +449,7 @@ export function App(): React.ReactElement {
       setActiveStream(streamName);
       activeStreamRef.current = streamName;
       historyRef.current = [];
+      loadedPagesRef.current = 1;
       setMessages([]);
       setNextBefore(null);
       setRoster([]);
@@ -415,23 +458,22 @@ export function App(): React.ReactElement {
       setView('console');
       window.scrollTo({ top: 0 });
       try {
-        const sub = await clientRef.current.joinSubscription(streamName, 'glasses', { startAt: 'latest' });
-        const [rosterRes, allDesc] = await Promise.all([
+        const [sub, rosterRes] = await Promise.all([
+          clientRef.current.joinSubscription(streamName, 'glasses', { startAt: 'latest' }),
           clientRef.current.listRoster(streamName),
-          clientRef.current.syncStreamHistory(streamName).catch(() => [] as BusMessage[]),
         ]);
         setRoster(rosterRes.subscriptions);
         setSubscription({ label: sub.label, handle: sub.handle });
         subRef.current = { label: sub.label, handle: sub.handle };
-        applySyncedHistory(allDesc);
         void startWatchLoop(streamName, { label: sub.label, handle: sub.handle });
+        startHistorySync(streamName);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setBusy(false);
       }
     },
-    [applySyncedHistory, startWatchLoop, stopLiveConsole],
+    [startHistorySync, startWatchLoop, stopLiveConsole],
   );
 
   const refreshRoster = useCallback(
@@ -964,24 +1006,15 @@ export function App(): React.ReactElement {
               className="btn"
               data-focusable="true"
               disabled={busy}
-              onClick={() =>
-                void (async () => {
-                  setWatchState('replaying');
-                  try {
-                    const allDesc = await clientRef.current.syncStreamHistory(activeStream);
-                    applySyncedHistory(allDesc);
-                    if (subRef.current && !watchAbortRef.current) {
-                      void startWatchLoop(activeStream, subRef.current);
-                    }
-                  } catch (err) {
-                    setError(err instanceof Error ? err.message : String(err));
-                  } finally {
-                    setWatchState(watchAbortRef.current ? 'waiting' : 'idle');
-                  }
-                })()
-              }
+              onClick={() => {
+                loadedPagesRef.current = 1;
+                startHistorySync(activeStream);
+                if (subRef.current && !watchAbortRef.current) {
+                  void startWatchLoop(activeStream, subRef.current);
+                }
+              }}
             >
-              Replay
+              {syncingHistory ? (syncedCount > 0 ? `Sync ${syncedCount}…` : 'Syncing…') : 'Replay'}
             </button>
           </div>
 
@@ -1067,7 +1100,7 @@ export function App(): React.ReactElement {
           <main className="scroll-area" aria-label="Messages">
             {messages.length === 0 && (
               <div className="card muted">
-                {busy ? 'Joining stream…' : 'Listening for messages…'}
+                {busy ? 'Joining stream…' : syncingHistory ? 'Syncing history…' : 'Listening for messages…'}
               </div>
             )}
             {messages.map((msg) => (

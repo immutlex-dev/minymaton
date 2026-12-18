@@ -452,33 +452,42 @@ export class MinymatonMcpClient {
 
   async syncStreamHistory(
     stream: string,
-    options: { maxRetained?: number; signal?: AbortSignal } = {},
+    options: {
+      maxRetained?: number;
+      signal?: AbortSignal;
+      onBatch?: (newestDesc: BusMessage[], hasMore: boolean, totalSeen: number) => void;
+    } = {},
   ): Promise<BusMessage[]> {
-    const maxRetained = options.maxRetained ?? 2000;
+    const maxRetained = options.maxRetained ?? 500;
     const temp = await this.createSubscription(stream, {
       startAt: 'earliest',
       signal: options.signal,
     });
-    const byId = new Map<string, BusMessage>();
+    let retained: BusMessage[] = [];
     let pendingAck: string | undefined;
+    let batches = 0;
+    let totalSeen = 0;
     try {
       while (!options.signal?.aborted) {
         const batch = await this.receive(temp.handle, {
           wait: false,
-          maxEvents: 100,
-          maxBytes: 262144,
+          maxEvents: 200,
+          maxBytes: 16384,
           ack: pendingAck,
           signal: options.signal,
         });
         pendingAck = batch.ack_after_handling;
         if (batch.events && batch.events.length > 0) {
-          for (const ev of batch.events) {
-            byId.set(ev.message_id, ev);
+          batches += 1;
+          totalSeen += batch.events.length;
+          retained = sortMessagesDesc([...batch.events, ...retained]).slice(0, maxRetained);
+          if (batches === 1 || batches % 10 === 0 || !batch.has_more) {
+            options.onBatch?.(retained, Boolean(batch.has_more), totalSeen);
           }
         }
-        if (!batch.has_more || byId.size >= maxRetained) break;
+        if (!batch.has_more) break;
       }
-      if (pendingAck) {
+      if (pendingAck && !options.signal?.aborted) {
         await this.receive(temp.handle, {
           maxEvents: 0,
           ack: pendingAck,
@@ -488,7 +497,7 @@ export class MinymatonMcpClient {
     } finally {
       await this.deleteSubscription(stream, temp.label, { keepalive: true }).catch(() => {});
     }
-    return sortMessagesDesc(Array.from(byId.values()));
+    return retained;
   }
 
   async replayRecent(
