@@ -218,11 +218,21 @@ export async function completeOAuthCallback(): Promise<{
   };
 }
 
+export class OAuthRefreshError extends Error {
+  constructor(
+    message: string,
+    readonly httpStatus?: number,
+    readonly permanent = false,
+  ) {
+    super(message);
+  }
+}
+
 export async function refreshOAuthCredentials(
   oauth: OAuthCredentials,
 ): Promise<OAuthCredentials> {
   if (!oauth.refreshToken) {
-    throw new Error('OAuth session expired and has no refresh token');
+    throw new OAuthRefreshError('OAuth session expired and has no refresh token', 401, true);
   }
   const form = new URLSearchParams({
     grant_type: 'refresh_token',
@@ -237,7 +247,8 @@ export async function refreshOAuthCredentials(
   });
   if (!resp.ok) {
     const text = await resp.text();
-    throw new Error(`OAuth refresh failed (${resp.status}): ${text}`);
+    const permanent = resp.status === 400 || resp.status === 401;
+    throw new OAuthRefreshError(`OAuth refresh failed (${resp.status}): ${text}`, resp.status, permanent);
   }
   const tokenJson = (await resp.json()) as {
     access_token: string;

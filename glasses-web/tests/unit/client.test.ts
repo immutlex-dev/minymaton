@@ -17,7 +17,7 @@ import {
   nudgeText,
   parseSseJsonRpc,
 } from '../../src/mcpClient';
-import { pkceS256Challenge } from '../../src/oauth';
+import { OAuthRefreshError, pkceS256Challenge, refreshOAuthCredentials } from '../../src/oauth';
 import { registerWebMcpTools, WebMcpActions } from '../../src/webmcp';
 
 beforeEach(() => {
@@ -156,5 +156,89 @@ describe('oauth & webmcp', () => {
     cleanup();
     expect(registered[0].signal?.aborted).toBe(true);
     delete document.modelContext;
+  });
+
+  it('retries 401 with refreshed token even before getToken ref updates and preserves transient failures', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string>)?.Authorization;
+      if (auth === 'Bearer old-access') {
+        return new Response('unauthorized', { status: 401 });
+      }
+      if (auth === 'Bearer fresh-access') {
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2026-07-28' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('unexpected auth ' + auth, { status: 403 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      let currentToken = 'old-access';
+      const client = new MinymatonMcpClient(
+        'https://mcp.example.test/mcp',
+        () => currentToken,
+        async () => {
+          // Simulate delayed ref update vs direct return value
+          return 'fresh-access';
+        },
+      );
+      await client.ensureInitialized();
+      expect(fetchMock).toHaveBeenCalledTimes(4); // 401 + initialize retry + 401 + notifications/initialized retry
+      expect(
+        (fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>).Authorization,
+      ).toBe('Bearer fresh-access');
+      expect(
+        (fetchMock.mock.calls[3]?.[1]?.headers as Record<string, string>).Authorization,
+      ).toBe('Bearer fresh-access');
+
+      fetchMock.mockClear();
+      let syncToken = 'old-access';
+      const syncClient = new MinymatonMcpClient(
+        'https://mcp.example.test/mcp',
+        () => syncToken,
+        async () => {
+          syncToken = 'fresh-access';
+          return syncToken;
+        },
+      );
+      await syncClient.ensureInitialized();
+      expect(fetchMock).toHaveBeenCalledTimes(3); // 401 + initialize retry + notifications/initialized
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('distinguishes permanent 400/401 refresh rejection from transient 502 errors', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response('bad grant', { status: 400 }))
+        .mockResolvedValueOnce(new Response('upstream down', { status: 502 })),
+    );
+    try {
+      await expect(
+        refreshOAuthCredentials({
+          clientId: 'cid',
+          tokenEndpoint: 'https://mcp.example.test/oauth/token',
+          resource: 'https://mcp.example.test/mcp',
+          accessToken: 'expired',
+          refreshToken: 'rt_1',
+        }),
+      ).rejects.toMatchObject({ httpStatus: 400, permanent: true } satisfies Partial<OAuthRefreshError>);
+
+      await expect(
+        refreshOAuthCredentials({
+          clientId: 'cid',
+          tokenEndpoint: 'https://mcp.example.test/oauth/token',
+          resource: 'https://mcp.example.test/mcp',
+          accessToken: 'expired',
+          refreshToken: 'rt_1',
+        }),
+      ).rejects.toMatchObject({ httpStatus: 502, permanent: false } satisfies Partial<OAuthRefreshError>);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

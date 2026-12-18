@@ -11,6 +11,7 @@ const VAULT_SERVER =
   path.resolve(import.meta.dirname, '../../../target/debug/minymaton-glasses-vault');
 const DIST_DIR = path.resolve(import.meta.dirname, '../../dist');
 const TEST_TOKEN = 'e2e_test_bearer_token_0123456789abcdef0123456789';
+const EXPIRED_OAUTH_TOKEN = 'e2e_expired_oauth_access_token';
 
 type RunningFixture = {
   baseUrl: string;
@@ -71,7 +72,38 @@ async function startFixture(): Promise<RunningFixture> {
 
   const webServer = http.createServer((req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
+    if (urlPath === '/minymaton/oauth/token' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += chunk.toString();
+      });
+      req.on('end', () => {
+        const params = new URLSearchParams(raw);
+        const rt = params.get('refresh_token');
+        if (rt !== 'rt_initial_1') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_grant' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(
+          JSON.stringify({
+            access_token: TEST_TOKEN,
+            refresh_token: 'rt_rotated_2',
+            token_type: 'Bearer',
+            expires_in: 300,
+          }),
+        );
+      });
+      return;
+    }
+
     if (urlPath === '/minymaton/mcp') {
+      if (req.headers.authorization === `Bearer ${EXPIRED_OAUTH_TOKEN}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_token' }));
+        return;
+      }
       const proxy = http.request(
         {
           hostname: '127.0.0.1',
@@ -231,6 +263,63 @@ test('600x600 persistent slot survives cleared storage + Neural Band + WebMCP', 
     ]);
     await expect(page.getByText('hello from webmcp')).toBeVisible();
     await glassesContext.close();
+  } finally {
+    await fixture.close();
+  }
+});
+
+
+test('persistent /k/<key>/ slot silently refreshes expired OAuth token and persists rotated refresh token', async ({ browser }) => {
+  const fixture = await startFixture();
+  try {
+    const createResp = await fetch(`${fixture.baseUrl}/api/slots`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        state: {
+          activeBusId: 'default',
+          customBuses: [],
+          credentials: {
+            default: {
+              oauth: {
+                clientId: 'e2e_client',
+                tokenEndpoint: `${fixture.baseUrl.replace(/\/minymaton-glasses$/, '')}/minymaton/oauth/token`,
+                resource: `${fixture.baseUrl.replace(/\/minymaton-glasses$/, '')}/minymaton/mcp`,
+                accessToken: EXPIRED_OAUTH_TOKEN,
+                refreshToken: 'rt_initial_1',
+                expiresAtMs: Date.now() - 60_000,
+              },
+            },
+          },
+          oauthClients: {},
+        },
+      }),
+    });
+    expect(createResp.status).toBe(201);
+    const { key } = (await createResp.json()) as { key: string };
+    const slotUrl = `${fixture.baseUrl}/k/${key}/`;
+
+    const ctx1 = await browser.newContext({ viewport: { width: 600, height: 600 } });
+    const page1 = await ctx1.newPage();
+    await page1.goto(slotUrl);
+    await expect(page1.getByRole('button', { name: /#agents/i })).toBeVisible();
+    await ctx1.close();
+
+    // Verify rotated refresh token + fresh access token were persisted in the vault slot.
+    const slotResp = await fetch(`${fixture.baseUrl}/api/slots/${key}`);
+    expect(slotResp.status).toBe(200);
+    const slotJson = (await slotResp.json()) as {
+      state: { credentials: { default?: { oauth?: { accessToken?: string; refreshToken?: string } } } };
+    };
+    expect(slotJson.state.credentials.default?.oauth?.accessToken).toBe(TEST_TOKEN);
+    expect(slotJson.state.credentials.default?.oauth?.refreshToken).toBe('rt_rotated_2');
+
+    // Reopening the same /k/<key>/ URL in another fresh context stays authenticated without re-auth.
+    const ctx2 = await browser.newContext({ viewport: { width: 600, height: 600 } });
+    const page2 = await ctx2.newPage();
+    await page2.goto(slotUrl);
+    await expect(page2.getByRole('button', { name: /#agents/i })).toBeVisible();
+    await ctx2.close();
   } finally {
     await fixture.close();
   }

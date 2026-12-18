@@ -183,11 +183,17 @@ export class MinymatonMcpClient {
 
   private async postJsonRpc(
     payload: Record<string, unknown>,
-    options: { signal?: AbortSignal; keepalive?: boolean; expectReply?: boolean; allowRefresh?: boolean } = {},
+    options: {
+      signal?: AbortSignal;
+      keepalive?: boolean;
+      expectReply?: boolean;
+      allowRefresh?: boolean;
+      tokenOverride?: string;
+    } = {},
   ): Promise<unknown> {
     const expectReply = options.expectReply ?? true;
     const allowRefresh = options.allowRefresh ?? true;
-    const token = this.getToken();
+    const token = options.tokenOverride ?? this.getToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
@@ -213,7 +219,11 @@ export class MinymatonMcpClient {
         const refreshed = await this.onUnauthorized();
         if (refreshed) {
           this.resetSession();
-          return this.postJsonRpc(payload, { ...options, allowRefresh: false });
+          return this.postJsonRpc(payload, {
+            ...options,
+            allowRefresh: false,
+            tokenOverride: refreshed,
+          });
         }
       }
       throw new McpError('unauthorized', 'Authentication required (HTTP 401)', 401);

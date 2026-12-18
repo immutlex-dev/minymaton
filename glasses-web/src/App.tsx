@@ -24,7 +24,7 @@ import {
   nudgeText,
   RosterEntry,
 } from './mcpClient';
-import { completeOAuthCallback, refreshOAuthCredentials, startOAuthFlow } from './oauth';
+import { completeOAuthCallback, OAuthRefreshError, refreshOAuthCredentials, startOAuthFlow } from './oauth';
 import { registerWebMcpTools, WebMcpActions } from './webmcp';
 
 type ViewMode = 'buses' | 'streams' | 'console';
@@ -94,30 +94,29 @@ export function App(): React.ReactElement {
   const activeBusRef = useRef(activeBus);
   activeBusRef.current = activeBus;
 
-  const updateStored = useCallback((updater: (prev: StoredAppState) => StoredAppState) => {
-    setStored((prev) => {
-      const next = updater(prev);
-      storedRef.current = next;
-      saveAppState(next);
-      const currentSlot = slotKeyRef.current;
-      if (currentSlot) {
-        void updateSlotState(currentSlot, next).catch(() => {});
-      }
-      return next;
-    });
+  const updateStored = useCallback((updater: (prev: StoredAppState) => StoredAppState): Promise<void> => {
+    // Update ref and localStorage synchronously so async retries immediately read fresh tokens.
+    const next = updater(storedRef.current);
+    storedRef.current = next;
+    saveAppState(next);
+    setStored(next);
+    const currentSlot = slotKeyRef.current;
+    if (currentSlot) {
+      return updateSlotState(currentSlot, next).catch(() => {});
+    }
+    return Promise.resolve();
   }, []);
 
   const refreshInFlightRef = useRef<Promise<string | null> | null>(null);
 
   const clearBusAuth = useCallback(
-    (busId: string) => {
+    (busId: string): Promise<void> =>
       updateStored((prev) => {
         if (!prev.credentials[busId]) return prev;
         const nextCreds = { ...prev.credentials };
         delete nextCreds[busId];
         return { ...prev, credentials: nextCreds };
-      });
-    },
+      }),
     [updateStored],
   );
 
@@ -126,21 +125,45 @@ export function App(): React.ReactElement {
     const bus = activeBusRef.current;
     const creds = storedRef.current.credentials[bus.id];
     if (!creds?.oauth?.refreshToken) return null;
+    const failedAccessToken = creds.oauth.accessToken;
+    const currentRefreshToken = creds.oauth.refreshToken;
     const promise = (async () => {
       try {
-        const nextOAuth = await refreshOAuthCredentials(creds.oauth!);
-        updateStored((prev) => ({
+        let oauthToUse = creds.oauth!;
+        const currentSlot = slotKeyRef.current;
+        if (currentSlot) {
+          const remote = await fetchSlotState(currentSlot).catch(() => null);
+          const remoteOAuth = remote?.credentials[bus.id]?.oauth;
+          if (
+            remote &&
+            remoteOAuth?.accessToken &&
+            (remoteOAuth.accessToken !== failedAccessToken ||
+              remoteOAuth.refreshToken !== currentRefreshToken)
+          ) {
+            await updateStored(() => remote);
+            if (remoteOAuth.expiresAtMs === undefined || remoteOAuth.expiresAtMs > Date.now()) {
+              return remoteOAuth.accessToken;
+            }
+            oauthToUse = remoteOAuth;
+          }
+        }
+
+        const nextOAuth = await refreshOAuthCredentials(oauthToUse);
+        await updateStored((prev) => ({
           ...prev,
           credentials: {
             ...prev.credentials,
-            [bus.id]: { ...prev.credentials[bus.id], oauth: nextOAuth },
+            [bus.id]: { oauth: nextOAuth },
           },
         }));
         return nextOAuth.accessToken;
-      } catch {
-        clearBusAuth(bus.id);
-        setView('buses');
-        return null;
+      } catch (err) {
+        if (err instanceof OAuthRefreshError && err.permanent) {
+          await clearBusAuth(bus.id);
+          setView('buses');
+          return null;
+        }
+        throw err;
       } finally {
         refreshInFlightRef.current = null;
       }
@@ -186,15 +209,6 @@ export function App(): React.ReactElement {
     return installFocusNavigation(root);
   }, []);
 
-  useEffect(() => {
-    const onPageHide = () => stopLiveConsole(true);
-    window.addEventListener('pagehide', onPageHide);
-    return () => {
-      window.removeEventListener('pagehide', onPageHide);
-      stopLiveConsole(true);
-    };
-  }, [stopLiveConsole]);
-
   const appendEvents = useCallback((incoming: BusMessage[]) => {
     if (incoming.length === 0) return;
     setMessages((prev) => {
@@ -225,7 +239,7 @@ export function App(): React.ReactElement {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [clearBusAuth]);
 
   useEffect(() => {
     let cancelled = false;
@@ -233,16 +247,26 @@ export function App(): React.ReactElement {
       try {
         const result = await completeOAuthCallback();
         if (result && !cancelled) {
-          updateStored((prev) => ({
+          await updateStored((prev) => ({
             ...prev,
             activeBusId: result.busId,
             credentials: {
               ...prev.credentials,
-              [result.busId]: { ...prev.credentials[result.busId], oauth: result.oauth },
+              [result.busId]: { oauth: result.oauth },
             },
           }));
-          setView('streams');
-          await loadStreams();
+          const targetBus =
+            allBuses(storedRef.current).find((b) => b.id === result.busId) ?? allBuses(storedRef.current)[0];
+          activeBusRef.current = targetBus;
+          clientRef.current = new MinymatonMcpClient(
+            targetBus.mcpUrl,
+            () => activeTokenForBus(storedRef.current.credentials[activeBusRef.current.id]),
+            refreshActiveOAuth,
+          );
+          if (!cancelled) {
+            setView('streams');
+            await loadStreams();
+          }
           return;
         }
       } catch (err) {
@@ -324,12 +348,35 @@ export function App(): React.ReactElement {
           if (ac.signal.aborted) break;
           setError(err instanceof Error ? err.message : String(err));
           setWatchState('idle');
+          watchAbortRef.current = null;
           break;
         }
       }
     },
     [appendEvents],
   );
+
+  useEffect(() => {
+    const onPageHide = () => stopLiveConsole(true);
+    const onResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      const streamName = activeStreamRef.current;
+      const currentSub = subRef.current;
+      if (streamName && currentSub && !watchAbortRef.current && !refreshInFlightRef.current) {
+        setError(null);
+        void startWatchLoop(streamName, currentSub);
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('online', onResume);
+    document.addEventListener('visibilitychange', onResume);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('online', onResume);
+      document.removeEventListener('visibilitychange', onResume);
+      stopLiveConsole(true);
+    };
+  }, [startWatchLoop, stopLiveConsole]);
 
   const openStream = useCallback(
     async (streamName: string) => {
@@ -502,11 +549,11 @@ export function App(): React.ReactElement {
   const handleSaveToken = async () => {
     const trimmed = tokenDraft.trim();
     if (!trimmed) return;
-    updateStored((prev) => ({
+    await updateStored((prev) => ({
       ...prev,
       credentials: {
         ...prev.credentials,
-        [activeBus.id]: { ...prev.credentials[activeBus.id], bearerToken: trimmed },
+        [activeBus.id]: { bearerToken: trimmed },
       },
     }));
     setTokenDraft('');
@@ -877,10 +924,13 @@ export function App(): React.ReactElement {
                   try {
                     const recent = await clientRef.current.replayRecent(activeStream, 30);
                     appendEvents(recent);
+                    if (subRef.current && !watchAbortRef.current) {
+                      void startWatchLoop(activeStream, subRef.current);
+                    }
                   } catch (err) {
                     setError(err instanceof Error ? err.message : String(err));
                   } finally {
-                    setWatchState(subRef.current ? 'waiting' : 'idle');
+                    setWatchState(watchAbortRef.current ? 'waiting' : 'idle');
                   }
                 })()
               }
